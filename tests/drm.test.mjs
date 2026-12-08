@@ -146,6 +146,8 @@ function makePersistentChrome() {
     message: event(),
     beforeRequest: event(),
     responseStarted: event(),
+    errorOccurred: event(),
+    completed: event(),
     tabRemoved: event(),
     tabUpdated: event(),
     installed: event(),
@@ -165,7 +167,12 @@ function makePersistentChrome() {
       },
     },
     storage: { local: areaStore(local), session: areaStore(session) },
-    webRequest: { onBeforeRequest: events.beforeRequest, onResponseStarted: events.responseStarted },
+    webRequest: {
+      onBeforeRequest: events.beforeRequest,
+      onResponseStarted: events.responseStarted,
+      onErrorOccurred: events.errorOccurred,
+      onCompleted: events.completed,
+    },
     tabs: { onRemoved: events.tabRemoved, onUpdated: events.tabUpdated, async sendMessage() { return { ok: true }; } },
     downloads: { onChanged: events.downloadChanged, async search() { return []; }, async download() { return 1; } },
     declarativeNetRequest: {

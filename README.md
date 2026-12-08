@@ -17,7 +17,7 @@ stream on a page — and brings them home **verified**. It is a Manifest V3 Chro
 extension with a live preview, resumable downloads, live HLS recording, and a pure-Rust-free,
 honest output path: nothing is re-encoded, everything is checked before it is saved.
 
-> v1.x was an MSE/popup recorder, fully replaced by the 2.0 rewrite. The whole **3.0.0** pass
+> v1.x was an MSE/popup recorder, fully replaced by the 2.0 rewrite. The whole **3.1.0** pass
 > renamed the project to Magpie, rebuilt the interface, and fixed a set of real correctness
 > bugs (see [What changed in 3.0](#what-changed-in-30)).
 

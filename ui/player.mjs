@@ -425,6 +425,10 @@ export function createPlayer(host, options = {}) {
   // Picture-in-Picture is a browser capability, not a promise: without it the
   // button never appears, because a dead control is worse than a missing one.
   const pipAvailable = "pictureInPictureEnabled" in document && document.pictureInPictureEnabled === true;
+  // The preview lives in the side panel, where the Fullscreen API is refused. A
+  // button that can only ever raise an error is worse than no button, so it is
+  // shown only where fullscreen is genuinely enabled.
+  const fullAvailable = document.fullscreenEnabled !== false;
 
   function setTitle(title) {
     cfg.title = typeof title === "string" ? title : "";
@@ -1016,6 +1020,7 @@ export function createPlayer(host, options = {}) {
   }
 
   function toggleFullscreen() {
+    if (!fullAvailable) return;
     const request = document.fullscreenElement ? document.exitFullscreen() : root.requestFullscreen();
     Promise.resolve(request).catch(() => fail("FULLSCREEN_FAILED"));
   }
@@ -1152,15 +1157,29 @@ export function createPlayer(host, options = {}) {
     ensureLoop();
     emit(true);
 
-    if (cfg.autoPlay) {
-      const attempt = video.play();
-      if (attempt && typeof attempt.catch === "function") {
-        // Chrome refuses unmuted autoplay in a fresh panel; the deck stays up
-        // so one click starts it.
-        attempt.catch(() => emit(true));
-      }
-    }
+    if (cfg.autoPlay) autoplay();
     return state();
+  }
+
+  /**
+   * Chrome refuses *unmuted* autoplay in a freshly opened side panel, and a
+   * refused play() is what left the preview looking frozen until a click. The
+   * honest way through is the one every player uses: start the stream muted so
+   * a frame actually moves, then restore sound the moment playback is running.
+   * Sound remains the user's choice — a preview the user muted stays muted.
+   */
+  function autoplay() {
+    if (!video) return;
+    const keepMuted = media.muted;
+    if (!keepMuted) video.muted = true;
+    const attempt = video.play();
+    if (attempt && typeof attempt.then === "function") {
+      attempt
+        .then(() => {
+          if (!destroyed && video && !keepMuted) video.muted = false;
+        })
+        .catch(() => emit(true));
+    }
   }
 
   async function loadSource(source) {
@@ -1612,6 +1631,7 @@ export function createPlayer(host, options = {}) {
   on(document, "fullscreenchange", onFullscreenChange);
 
   if (!pipAvailable) btnPip.hidden = true;
+  if (!fullAvailable) btnFull.hidden = true;
   root.tabIndex = -1;
   root.setAttribute("aria-keyshortcuts", KEYSHORTCUTS);
   setTitle(cfg.title);

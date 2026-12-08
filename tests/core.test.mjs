@@ -661,6 +661,8 @@ function makeChromeStub() {
     message: event(),
     beforeRequest: event(),
     responseStarted: event(),
+    errorOccurred: event(),
+    completed: event(),
     tabRemoved: event(),
     tabUpdated: event(),
     installed: event(),
@@ -689,7 +691,12 @@ function makeChromeStub() {
         },
       },
       storage: { local: areaStore(local), session: areaStore(session) },
-      webRequest: { onBeforeRequest: events.beforeRequest, onResponseStarted: events.responseStarted },
+      webRequest: {
+        onBeforeRequest: events.beforeRequest,
+        onResponseStarted: events.responseStarted,
+        onErrorOccurred: events.errorOccurred,
+        onCompleted: events.completed,
+      },
       tabs: {
         onRemoved: events.tabRemoved,
         onUpdated: events.tabUpdated,
@@ -1016,6 +1023,62 @@ test("a finished download is named with its extension exactly once", () => {
   assert.equal(makeFilename("   ", "ts"), "video.ts");
   // A name that is nothing but the extension must not become a dotfile.
   assert.equal(makeFilename(".mp4", "mp4"), "video.mp4");
+});
+
+test("an unreachable URL is marked gone and sinks below the live rows", async () => {
+  const tabId = 41;
+  observe(tabId, "https://cdn.test/v/gone1.mp4", { contentType: "video/mp4" });
+  observe(tabId, "https://cdn.test/v/live1.mp4", { contentType: "video/mp4" });
+  await settle(15);
+
+  // A 404 on the first URL is the network proving it dead.
+  bgStub.events.completed.fire({
+    tabId,
+    frameId: 0,
+    requestId: "miss-1",
+    url: "https://cdn.test/v/gone1.mp4",
+    statusCode: 404,
+    type: "other",
+    responseHeaders: [],
+  });
+  await settle(15);
+
+  const items = (await scanIn(tabId)).items;
+  const gone = items.find((i) => i.url.endsWith("gone1.mp4"));
+  const live = items.find((i) => i.url.endsWith("live1.mp4"));
+  assert.equal(gone.status, "gone", "a 404 must mark the row gone");
+  assert.match(gone.note, /404/);
+  assert.equal(live.status, "ready", "an unrelated row must not be marked");
+
+  // Seeing it serve again clears the verdict (a signed URL came back to life).
+  observe(tabId, "https://cdn.test/v/gone1.mp4", { contentType: "video/mp4" });
+  await settle(15);
+  assert.equal((await scanIn(tabId)).items.find((i) => i.url.endsWith("gone1.mp4")).status, "ready");
+});
+
+test("a post-response abort never marks a healthy URL gone (MSE facade)", async () => {
+  const tabId = 42;
+  const url = "https://cdn.test/v/facade.mp4";
+  const requestId = "facade-1";
+  bgStub.events.beforeRequest.fire({ tabId, frameId: 0, requestId, url, type: "media" });
+  // A 200 with a real body: the URL works.
+  bgStub.events.responseStarted.fire({
+    tabId,
+    frameId: 0,
+    requestId,
+    url,
+    statusCode: 200,
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }],
+  });
+  await settle(15);
+
+  // The player then aborts its range read; the same id errors *after* answering.
+  bgStub.events.errorOccurred.fire({ tabId, frameId: 0, requestId, url, type: "media", error: "net::ERR_ABORTED" });
+  await settle(15);
+
+  const item = (await scanIn(tabId)).items.find((i) => i.url === url);
+  assert.ok(item, "the served URL is a row");
+  assert.notEqual(item.status, "gone", "a 2xx-then-abort must not be read as a dead URL");
 });
 
 test("an unsafe title is tamed, not dropped", () => {

@@ -100,6 +100,9 @@ const STR = {
   unknownQuality: "نامشخص",
   hiddenSource: "منبع پنهان",
   drmTag: "DRM",
+  gone: "در دسترس نیست",
+  goneNote: "این نشانی دیگر پاسخ نمی‌دهد یا حذف شده است.",
+  goneBadge: "ناموجود",
 
   oops: "انجام نشد؛ یک‌بار دیگر تلاش کن.",
 
@@ -241,6 +244,9 @@ let variantPump = 0;
 
 const itemRows = new Map();
 const jobRows = new Map();
+
+/** Coalesces a burst of scan updates into a single render. */
+let itemsFrame = 0;
 
 /** Whether the finished-download history is unfolded. Persisted with settings. */
 let historyOpen = false;
@@ -611,30 +617,38 @@ function bindListEvents() {
     const r = rowOf(event);
     if (!r) return;
     r.hovered = event.target;
-    if (overPeekControl(r.hovered) || peekPointOnWindow(r, event)) peekAway(r);
-    else peekWant(r);
+    // Hovering a control (or the picture itself) is presence, not a reason to
+    // leave: the window sits clear of the strip, so it never hides a button. The
+    // old "the pointer reached a control -> close" rule killed the window the
+    // instant the pointer crossed the row, which read as "it plays, then
+    // vanishes". The one exception is the rare clamped layout where the window
+    // really does cover the control under the pointer — then it must step aside
+    // or it would swallow the click. `peekWant` no-ops for a row already open.
+    if (peekBlocksControl(r, event.target, event.clientX, event.clientY)) {
+      if (peek.row === r) peekStop();
+    } else {
+      peekWant(r);
+    }
   });
   itemsList.addEventListener("pointerout", (event) => {
     const r = rowOf(event);
     if (!r) return;
     const to = event.relatedTarget;
+    peekNotePoint(event);
     if (to && r.li.contains(to)) return;
     r.hovered = null;
     peekDrop(r);
   });
   itemsList.addEventListener("pointermove", (event) => {
+    peekNotePoint(event);
     const r = rowOf(event);
     if (!r || peek.row !== r) return;
-    const tile = r.refs.peek;
-    if (!tile || !tile.classList.contains("is-live") || !tile.contains(event.target)) return;
-    const box = r.li.getBoundingClientRect();
-    if (event.clientY < box.top || event.clientY > box.bottom) peekStop();
+    if (!peekInPresence(r, event.clientX, event.clientY)) peekStop();
   });
   itemsList.addEventListener("focusin", (event) => {
     const r = rowOf(event);
     if (!r) return;
-    if (overPeekControl(event.target)) peekAway(r);
-    else peekWant(r);
+    peekWant(r);
   });
   itemsList.addEventListener("focusout", (event) => {
     const r = rowOf(event);
@@ -692,6 +706,12 @@ function updateItemRow(row, item) {
 
   setText(row.refs.title, itemTitle(item));
   setTitle(row.refs.title, item.url || "");
+  // A dead item is struck through, so it is visually unmistakable at a glance.
+  const gone = item.status === "gone";
+  if (row.li.classList.contains("is-gone") !== gone) row.li.classList.toggle("is-gone", gone);
+  // The screening room was opened on a URL that has since died: close it rather
+  // than leave a player retrying a 404 behind the list.
+  if (gone && activeRow === row && previewOpen) closePreview();
   setText(row.refs.kind, kindTag(item));
   setText(row.refs.proto, isHiddenKind(kind) ? "" : extOf(item.url).toUpperCase());
   setTitle(row.refs.thumb, item.url || hostOf(item.pageUrl));
@@ -777,6 +797,12 @@ function itemVerdict(row, item) {
   if (kindOf(item) === "hidden") {
     return { text: STR.hiddenSource, tone: "is-info", note: str(item.note) || STR.placeholderNote };
   }
+  // The URL stopped working (403/404/expired, or the request failed): it is no
+  // longer downloadable, and the row says so instead of offering a dead button.
+  if (item.status === "gone") {
+    const why = str(item.note) ? ` (${item.note})` : "";
+    return { text: STR.gone, tone: "is-bad", note: `${STR.goneNote}${why}` };
+  }
   if (row.live) return { text: STR.live, tone: "is-run", note: STR.liveNote };
   if (row.variantState === "failed") return { text: STR.unknownQuality, tone: "is-warn", note: STR.variantFailed };
   if (kindOf(item) === "audio") return { text: STR.audio, tone: "is-idle", note: "" };
@@ -787,13 +813,23 @@ function isDrm(row) {
   return !!(row && ((row.item && row.item.drm) || row.drmActive));
 }
 
+/** An item whose URL the network proved dead (403/404/expired/failed). */
+function isGone(row) {
+  return !!(row && row.item && row.item.status === "gone");
+}
+
+/** Sort key: live items (0) float above gone/unavailable ones (1). */
+function goneRank(item) {
+  return item && item.status === "gone" ? 1 : 0;
+}
+
 function renderItemActions(row) {
   const item = row.item;
   if (!item) return;
   const kind = kindOf(item);
   const hidden = kind === "hidden";
   const drm = isDrm(row);
-  const canDownload = !hidden && !drm && !row.live;
+  const canDownload = !hidden && !drm && !row.live && !isGone(row);
   const download = row.refs.downloadBtn;
   if (download) {
     download.disabled = !canDownload;
@@ -1068,7 +1104,9 @@ function selectedVariant(select) {
 // ---------------------------------------------------------------------------
 
 function renderItems() {
-  const list = scanItems.filter(visibleItem);
+  // Dead URLs sink to the bottom: they are still shown (so the row does not
+  // blink away mid-page), but they no longer sit among the usable sources.
+  const list = scanItems.filter(visibleItem).sort((a, b) => goneRank(a) - goneRank(b));
   const keep = new Set();
 
   for (const item of list) {
@@ -1095,6 +1133,28 @@ function renderItems() {
   orderRows(el.items, list.map(itemKey));
   setHidden(el.itemsEmpty, list.length > 0);
   for (const row of itemRows.values()) row.li.hidden = false;
+}
+
+/**
+ * The scan updates arrive in bursts (one per request while a page plays), and
+ * every one of them used to re-render the whole list synchronously. One frame
+ * is enough to paint them all: requests that land faster than the panel can
+ * paint cost exactly one render. Mirrors `paintJobsSoon`, including the timer,
+ * because a backgrounded panel has its animation frames throttled.
+ */
+function paintItemsSoon() {
+  if (itemsFrame) return;
+  itemsFrame = requestAnimationFrame(() => {
+    itemsFrame = 0;
+    renderItems();
+  });
+  setTimeout(() => {
+    if (itemsFrame) {
+      cancelAnimationFrame(itemsFrame);
+      itemsFrame = 0;
+      renderItems();
+    }
+  }, PAINT_FALLBACK_MS);
 }
 
 function orderRows(container, keys) {
@@ -1133,6 +1193,8 @@ function peekSource(row) {
   const kind = kindOf(item);
   if (kind === "hidden" || kind === "drm" || isDrm(row)) return null;
   if (kind === "dash") return null;
+  // A dead URL has nothing to preview, and its preview would just fail.
+  if (item.status === "gone") return null;
   const chosen = selectedVariant(row.refs.variant);
   const url = str(chosen ? chosen.uri : item.url);
   return url ? { kind, url, chosen: chosen || null } : null;
@@ -1205,45 +1267,6 @@ function peekClearTop(row, size, minTop, maxTop) {
   if (below <= maxTop) return below;
   const above = strip.top - PEEK_WIN_GAP - size.height;
   return above >= minTop ? above : null;
-}
-
-/** Pointer is on one of the row's controls. The window leaves at once, `:hover`
- *  notwithstanding: the row is still hovered, but a pointer that reached the
- *  button is aiming at the button, and the picture is only in its way. */
-function peekAway(row) {
-  if (peek.row === row) peekStop();
-}
-
-/** True when the pointer is on a thing the user can act on. The peek's own slot
- *  is the one exception: the tile inside it carries `role="button"` because it
- *  opens the large preview, and hovering it is how the window is summoned. */
-function overPeekControl(node) {
-  const control = node && node.closest && node.closest("button, select, a, input, textarea, [role='button']");
-  return !!control && !control.closest("[data-peek-slot]");
-}
-
-/** True when a real pointer is resting on the open window while standing outside
- *  its own row — which is where the window sits for most rows, right under the
- *  strip. The slot exception above must not apply there: closing the window
- *  re-hits the tile under a pointer that never came back, the row re-enters, and
- *  the window would summon itself again and again. Geometry, not the DOM, says
- *  whether the pointer is back on the picture.
- *
- *  A synthetic event carries no position, so it lands outside every rectangle
- *  here and these probes keep behaving like a plain DOM hover. */
-function peekPointOnWindow(row, event) {
-  const tile = row && row.refs.peek;
-  const x = event ? event.clientX : null;
-  const y = event ? event.clientY : null;
-  if (!tile || typeof x !== "number" || typeof y !== "number") return false;
-  const win = tile.getBoundingClientRect();
-  if (x < win.left || x > win.right || y < win.top || y > win.bottom) return false;
-  const box = row.li.getBoundingClientRect();
-  if (x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) return false;
-  const rest = tile.closest("[data-peek-slot]");
-  if (!rest) return true;
-  const slot = rest.getBoundingClientRect();
-  return !(x >= slot.left && x <= slot.right && y >= slot.top && y <= slot.bottom);
 }
 
 /** Writes the measured rectangle onto the open window: centred across the panel,
@@ -1339,6 +1362,60 @@ function paintPeekTile(row) {
   setAttr(tile, "aria-disabled", playable ? "false" : "true");
 }
 
+/** Where the pointer last was, as the browser reported it. Used to decide, when
+ *  the grace timer fires, whether the pointer is on the picture even though no
+ *  pointer event is reaching the row (the window is a fixed overlay, so the row
+ *  can stop receiving moves while the picture is still under the pointer). */
+let peekPointer = { x: -1, y: -1 };
+
+function peekNotePoint(event) {
+  if (event && typeof event.clientX === "number" && typeof event.clientY === "number") {
+    peekPointer = { x: event.clientX, y: event.clientY };
+  }
+}
+
+/** True when (x, y) is on the row, on the open picture, or in the small gap
+ *  between them. The window is deliberately placed clear of the row, so the two
+ *  rectangles do not touch: without the gap the pointer would have to cross a
+ *  dead band to reach the picture and the window would close on the way. */
+function peekInPresence(row, x, y) {
+  if (typeof x !== "number" || typeof y !== "number") return true;
+  const pad = 10;
+  const box = row.li.getBoundingClientRect();
+  if (x >= box.left - pad && x <= box.right + pad && y >= box.top - pad && y <= box.bottom + pad) return true;
+  const tile = row.refs.peek;
+  if (tile && tile.classList.contains("is-live")) {
+    const win = tile.getBoundingClientRect();
+    if (x >= win.left - pad && x <= win.right + pad && y >= win.top - pad && y <= win.bottom + pad) return true;
+    // The band between the row and the window is part of the same gesture.
+    const top = Math.min(box.bottom, win.top);
+    const bottom = Math.max(box.top, win.bottom);
+    const left = Math.min(box.left, win.left);
+    const right = Math.max(box.right, win.right);
+    if (x >= left - pad && x <= right + pad && y >= top - pad && y <= bottom + pad) return true;
+  }
+  return false;
+}
+
+/**
+ * True only when the open window would swallow a pointer that is on one of the
+ * row's real controls — the rare clamped layout where the picture lands over
+ * the strip. The window's rectangle has to contain the point *and* the point has
+ * to be on an interactive control that is not the peek slot itself, so an
+ * ordinary hover across the row never triggers this.
+ */
+function peekBlocksControl(row, node, x, y) {
+  const tile = row && row.refs.peek;
+  if (!tile || !tile.classList.contains("is-live")) return false;
+  if (typeof x !== "number" || typeof y !== "number") return false;
+  const control = node && node.closest && node.closest("button, select, a, input, textarea");
+  if (!control) return false;
+  const win = tile.getBoundingClientRect();
+  if (x < win.left || x > win.right || y < win.top || y > win.bottom) return false;
+  const rest = control.getBoundingClientRect();
+  return !(x < rest.left || x > rest.right || y < rest.top || y > rest.bottom);
+}
+
 /** Pointer is on the row: wait out the intent delay, then open the window. */
 function peekWant(row) {
   if (!row.li.isConnected) return;
@@ -1353,21 +1430,25 @@ function peekWant(row) {
   }, PEEK_DELAY_MS);
 }
 
-/** Pointer left the row. It may be on its way to the download button and back,
- *  so the window survives a short absence instead of flickering shut. */
+/** Pointer left the row. It may be on its way to the picture, the download
+ *  button, or back, so the window survives a short absence instead of
+ *  flickering shut — and it is kept alive outright while the pointer is on the
+ *  picture or in the gap between it and the row. */
 function peekDrop(row) {
   if (peek.row !== row) return;
+  if (peekInPresence(row, peekPointer.x, peekPointer.y)) return;
   clearTimeout(peek.grace);
   peek.grace = setTimeout(() => {
     peek.grace = 0;
     if (peek.row !== row) return;
     // Focus counts as presence too: the keyboard has no pointer to hover with.
     if (row.li.matches(":hover") || row.li.contains(document.activeElement)) return;
+    if (peekInPresence(row, peekPointer.x, peekPointer.y)) return;
     peekStop();
   }, PEEK_GRACE_MS);
 }
 
-function peekStop() {
+function peekStop(reason) {
   peek.token += 1;
   clearTimeout(peek.timer);
   clearTimeout(peek.grace);
@@ -1945,6 +2026,7 @@ function openPreviewFor(row) {
 
 async function openPreview(row) {
   const item = row.item;
+  if (!item || item.status === "gone") return;
   const token = ++previewSeq;
   previewOpen = true;
   el.preview.hidden = false;
@@ -3014,12 +3096,12 @@ function onRuntimeMessage(msg) {
       if (Array.isArray(msg.items)) {
         scanItems = msg.items.filter(visibleItem);
         renderSummary();
-        renderItems();
+        paintItemsSoon();
         setScanBusy(false);
       } else {
         loadScan().then(() => {
           renderSummary();
-          renderItems();
+          paintItemsSoon();
           setScanBusy(false);
         });
       }
@@ -3077,7 +3159,7 @@ function onStorageChanged(changes, area) {
       const value = changes[key].newValue;
       scanItems = value && Array.isArray(value.items) ? value.items.filter(visibleItem) : [];
       renderSummary();
-      renderItems();
+      paintItemsSoon();
       setScanBusy(false);
     }
     return;

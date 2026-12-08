@@ -54,6 +54,7 @@ const mock = `
     { id: "i2", url: "https://cdn.example/feature.mp4", kind: "direct", title: "Aurora (2026) 4K", sources: ["dom"], duration: 7320 },
     { id: "i3", url: "https://cdn.example/live/index.m3u8", kind: "hls", title: "Live — Signal Deck", live: true, sources: ["network"] },
     { id: "i4", url: "https://cdn.example/audio/track.m4a", kind: "direct", title: "Magpie Theme", audioOnly: true, sources: ["dom"] },
+    { id: "i5", url: "https://cdn.example/deleted/master.m3u8", kind: "hls", title: "Old Broadcast (2024)", status: "gone", note: "HTTP 404", sources: ["network"] },
   ];
   const jobs = [
     { id: "j1", state: "downloading", kind: "hls", title: "Behind the Feather — Episode 3", url: "https://cdn.example/master.m3u8", progress: { segmentsDone: 42, segmentsTotal: 180, percent: 23, bytesReceived: 41000000, bytesTotal: 180000000 } },
@@ -105,6 +106,18 @@ const BASE = process.env.SHOT_BASE;
     return page;
   };
   const page = await shoot("panel", "dark");
+  // The screening room: open the large preview on the first row.
+  await page.evaluate(() => {
+    const btn = document.querySelector(".item .preview-btn");
+    if (btn) btn.click();
+  });
+  await page.waitForTimeout(900);
+  await page.screenshot({ path: ${JSON.stringify(out)} + "/preview.png" });
+  await page.evaluate(() => {
+    const close = document.getElementById("preview-close");
+    if (close) close.click();
+  });
+  await page.waitForTimeout(300);
   await page.evaluate(() => document.getElementById("settings-toggle").click());
   await page.waitForTimeout(500);
   await page.screenshot({ path: ${JSON.stringify(out)} + "/settings.png" });
@@ -126,7 +139,7 @@ try {
     stdio: "inherit",
     env: { ...process.env, CHROME_PATH: chromePath, SHOT_REPO: repo },
   });
-  console.log("wrote docs/panel.png, docs/panel-light.png, docs/settings.png");
+  console.log("wrote docs/panel.png, docs/panel-light.png, docs/settings.png, docs/preview.png");
 } finally {
   server.close();
   fs.rmSync(scriptPath, { force: true });

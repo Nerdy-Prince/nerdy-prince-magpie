@@ -247,11 +247,33 @@ async function readScan(tabId) {
   return entry || { tabId, items: [], updatedAt: 0, pageUrl: "" };
 }
 
+/**
+ * Serialize every read-modify-write of a tab's scan.
+ *
+ * `addDetected`, `noteStreamAlive` and `markUnavailable` each read the entry,
+ * mutate it, and write it back — and webRequest fires them concurrently, one per
+ * request. Without this lock two sightings that overlap read the same snapshot
+ * and the second write silently discards the first item: the classic lost
+ * update. On a page that loads its media in a burst this dropped genuine finds,
+ * and a 403/404 arriving in the same burst could be stepped over by a later
+ * write. The lock is a per-tab promise chain, so the mutations run one at a time
+ * in arrival order and none is lost.
+ */
+const scanLocks = new Map(); // tabId -> tail of the promise chain
+function withScanLock(tabId, fn) {
+  const prev = scanLocks.get(tabId) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  // Keep the chain alive but never let one rejection poison the next waiter.
+  scanLocks.set(tabId, run.then(() => {}, () => {}));
+  return run;
+}
+
 async function writeScan(tabId, entry) {
   const next = { ...entry, tabId, updatedAt: Date.now() };
   await chrome.storage.session.set({ [SCAN_PREFIX + tabId]: next });
   updateBadge(tabId, next.items);
-  broadcast({ type: "SCAN_UPDATED", tabId, items: next.items, pageUrl: next.pageUrl, updatedAt: next.updatedAt });
+  // The panel also listens to `storage.onChanged` for this key, so broadcasting
+  // here too made every write render twice. Storage is the single channel.
   return next;
 }
 
@@ -265,15 +287,46 @@ async function updateBadge(tabId, items) {
   }
 }
 
-/** Dedupe key: the fragment is irrelevant, the query is not (it carries tokens). */
+/**
+ * Query parameters that carry a per-request signature, token or expiry.
+ *
+ * A signed media URL rotates these on every view, so keying an item on the whole
+ * query string produced a fresh row for the same video on each request. The
+ * fragments are dropped from the *key* only; the item keeps its full URL.
+ */
+const VOLATILE_PARAMS = /^(token|t|sig|signature|sign|expires?|exp|hdntl|hdnts|hash|h|key|auth|authorization|policy|st|se|sp|sv|sr|skoid|x-amz-[a-z-]+|x-goog-[a-z-]+|__token__|md5|ts|_|cb|cachebust|rand|nonce)$/i;
+
+/** Long opaque values (base64/hex blobs) are signatures, not selectors. */
+function looksOpaque(value) {
+  return typeof value === "string" && value.length >= 28 && /^[A-Za-z0-9_\-.:=+/]+$/.test(value);
+}
+
+/**
+ * The dedupe key for a URL.
+ *
+ * The fragment is irrelevant. Volatile signature parameters are dropped so a
+ * rotating signed URL stays one row; everything else in the query is kept,
+ * because it can genuinely select a different video (`?id=1` vs `?id=2`).
+ */
 function normalizeUrl(url) {
+  let u;
   try {
-    const u = new URL(url);
-    u.hash = "";
-    return u.href;
+    u = new URL(url);
   } catch {
     return String(url || "");
   }
+  u.hash = "";
+  const keep = [];
+  for (const [name, value] of u.searchParams) {
+    if (VOLATILE_PARAMS.test(name)) continue;
+    if (looksOpaque(value)) continue;
+    keep.push([name, value]);
+  }
+  keep.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const search = new URLSearchParams();
+  for (const [name, value] of keep) search.append(name, value);
+  u.search = search.toString();
+  return u.href;
 }
 
 function guessTitle(url) {
@@ -290,6 +343,10 @@ function guessTitle(url) {
  * reported by the DOM, by Resource Timing and by webRequest merges into one.
  */
 async function addDetected(tabId, incoming) {
+  return withScanLock(tabId, () => addDetectedLocked(tabId, incoming));
+}
+
+async function addDetectedLocked(tabId, incoming) {
   const scan = await readScan(tabId);
 
   // blob: URLs are NEVER offered for download. We record only that a player
@@ -346,6 +403,22 @@ async function addDetected(tabId, incoming) {
       existing.frameId = incoming.frameId;
       touched = true;
     }
+    // A later, more specific classification (a webRequest content-type after a
+    // bare DOM sighting) must be allowed to correct the stored kind.
+    if (incoming.contentType) {
+      const cls = classify({ url: incoming.url, contentType: incoming.contentType });
+      if (cls.kind !== "unresolved" && cls.kind !== existing.kind) {
+        existing.kind = cls.kind;
+        existing.contentType = incoming.contentType;
+        touched = true;
+      }
+    }
+    // Observing it alive again clears a previous "gone" verdict.
+    if (existing.status === "gone") {
+      existing.status = "ready";
+      existing.note = "";
+      touched = true;
+    }
     const src = incoming.source || "dom";
     if (!existing.sources.includes(src)) {
       existing.sources.push(src);
@@ -375,6 +448,9 @@ async function addDetected(tabId, incoming) {
     sources: [incoming.source || "dom"],
     discoveredAt: Date.now(),
   };
+  // The real URL for a page whose player was flagged as a blob source: that
+  // placeholder has served its purpose, so it is retired rather than lingering.
+  scan.items = scan.items.filter((i) => !i.placeholder);
   scan.items.push(item);
   if (incoming.pageUrl) scan.pageUrl = incoming.pageUrl;
   await writeScan(tabId, scan);
@@ -391,7 +467,56 @@ async function addDetected(tabId, incoming) {
 const TRACKED_EXT = new RegExp(`\\.${MEDIA_EXT_PATTERN}(?:[?#]|$)`, "i");
 const OBSERVED_TYPES = ["media", "xmlhttprequest", "other"];
 
+/**
+ * Media segments: the pieces a playlist is made of, never a video of their own.
+ *
+ * A `.ts`/`.m4s`/`.m4v`/`.aac` fetch is almost always one segment of an HLS or
+ * DASH stream whose playlist is already a row. Offering each of the hundreds of
+ * segments as its own "video" was the single biggest source of clutter and of
+ * wasted detection work. They are observed (so a sibling request can prove the
+ * playlist alive) but never promoted to a row on their own.
+ */
+const SEGMENT_EXT = /\\.(ts|m4s|m4v|m4a|aac|cmfv|cmfa|cmft)(?:[?#]|$)/i;
+
+/**
+ * Is this URL a *playlist or a standalone file*, rather than a segment?
+ *
+ * A `.m3u8`/`.mpd` always qualifies. A direct file (`.mp4`, `.webm`, `.mkv`, …)
+ * qualifies: it is a whole video. A segment does not — unless it is the only
+ * thing we ever see and no playlist exists, which `isOnlyCandidate` handles
+ * downstream. The classifier still decides the final kind.
+ */
+const PLAYLIST_RE = new RegExp(`\\.(?:${[...HLS_EXTENSIONS, ...DASH_EXTENSIONS].join("|")})(?:[?#]|$)`, "i");
+
+/**
+ * Is this URL a *playlist or a standalone file*, rather than a segment?
+ *
+ * A playlist always qualifies. A direct file (`.mp4`, `.webm`, `.mkv`, …)
+ * qualifies: it is a whole video. A segment does not. The classifier still
+ * decides the final kind.
+ */
+function isDownloadableCandidate(url) {
+  return PLAYLIST_RE.test(url) || !SEGMENT_EXT.test(url);
+}
+
 const inFlight = new Map(); // requestId -> { url, frameId, tabId, time }
+// Request ids that already produced a real response (status < 400). A later
+// `onErrorOccurred` for the same id is a *post-response* abort — the classic
+// MSE facade, where the browser aborts a range read after the player stopped
+// using it — and must never be mistaken for the URL having died.
+const completedReqs = new Set();
+
+function rememberCompleted(requestId) {
+  completedReqs.add(requestId);
+  if (completedReqs.size > 600) {
+    // A Set iterates in insertion order, so the first entries are the oldest.
+    let excess = completedReqs.size - 600;
+    for (const id of completedReqs) {
+      completedReqs.delete(id);
+      if (--excess <= 0) break;
+    }
+  }
+}
 
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
@@ -403,9 +528,11 @@ chrome.webRequest.onBeforeRequest.addListener(
       tabId: details.tabId,
       time: Date.now(),
     });
+    // A hard cap, oldest-first: the old code only pruned entries older than two
+    // minutes, so a busy tab could sit above the cap forever.
     if (inFlight.size > 400) {
-      const cutoff = Date.now() - 120000;
-      for (const [k, v] of inFlight) if (v.time < cutoff) inFlight.delete(k);
+      const oldest = [...inFlight.entries()].sort((a, b) => a[1].time - b[1].time);
+      for (let i = 0; i < oldest.length - 400; i += 1) inFlight.delete(oldest[i][0]);
     }
   },
   { urls: ["<all_urls>"], types: OBSERVED_TYPES }
@@ -418,8 +545,20 @@ chrome.webRequest.onResponseStarted.addListener(
     if (!req || details.tabId < 0) return;
 
     const contentType = headerValue(details.responseHeaders, "content-type");
+    const status = details.statusCode || 0;
     const cls = classify({ url: details.url, contentType });
     if (cls.kind === "unresolved") return;
+
+    // A served response is proof the URL works right now. Remember it so a
+    // teardown abort afterwards is not read as the URL dying.
+    if (status < 400) rememberCompleted(details.requestId);
+
+    // A playlist or a whole file is a row. A segment is not: it only proves the
+    // stream it belongs to is alive, which `noteStreamAlive` records.
+    if (!isDownloadableCandidate(details.url) && cls.kind !== "hls" && cls.kind !== "dash") {
+      noteStreamAlive(details.tabId, details.url);
+      return;
+    }
 
     addDetected(details.tabId, {
       url: details.url,
@@ -431,6 +570,116 @@ chrome.webRequest.onResponseStarted.addListener(
   { urls: ["<all_urls>"], types: OBSERVED_TYPES },
   ["responseHeaders"]
 );
+
+/**
+ * A media request that failed, or was refused by the server.
+ *
+ * Without this the panel kept offering a row whose URL was dead — you could
+ * click Download on a 404 forever. A failed fetch of a known item marks it
+ * `gone` (struck through), and a failed playlist also takes its segment rows
+ * with it.
+ */
+chrome.webRequest.onErrorOccurred.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    inFlight.delete(details.requestId);
+    // A request that already answered (2xx) and was then aborted by the page or
+    // by MSE buffering is not a dead URL. Only a request that never produced a
+    // good response can prove the address is gone.
+    if (completedReqs.has(details.requestId)) {
+      completedReqs.delete(details.requestId);
+      return;
+    }
+    if (!TRACKED_EXT.test(details.url) && details.type !== "media") return;
+    markUnavailable(details.tabId, details.url, details.error || "network error").catch(() => {});
+  },
+  { urls: ["<all_urls>"], types: OBSERVED_TYPES }
+);
+
+/**
+ * A media response with a failure status (403, 404, 410, …).
+ *
+ * `onResponseStarted` ignores the status entirely, so an expired link looked
+ * exactly like a working one. Here it is the difference between "ready" and
+ * "gone".
+ */
+chrome.webRequest.onCompleted.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    const status = details.statusCode || 0;
+    if (status < 400) {
+      // A clean completion is also proof of life for the abort guard above.
+      rememberCompleted(details.requestId);
+      return;
+    }
+    if (!TRACKED_EXT.test(details.url) && details.type !== "media") return;
+    markUnavailable(details.tabId, details.url, `HTTP ${status}`).catch(() => {});
+  },
+  { urls: ["<all_urls>"], types: OBSERVED_TYPES },
+  ["responseHeaders"]
+);
+
+// ---------------------------------------------------------------------------
+// Liveness
+// ---------------------------------------------------------------------------
+
+/**
+ * The moment a segment of a stream is fetched, that stream is demonstrably
+ * alive. Used to clear a stale `gone` verdict when a signed URL comes back to
+ * life, without promoting the segment to a row.
+ */
+async function noteStreamAlive(tabId, segmentUrl) {
+  return withScanLock(tabId, async () => {
+    const scan = await readScan(tabId);
+    const base = segmentDir(segmentUrl);
+    let touched = false;
+    for (const item of scan.items) {
+      if (item.status !== "gone") continue;
+      if (segmentDir(item.url) !== base) continue;
+      item.status = "ready";
+      item.note = "";
+      touched = true;
+    }
+    if (touched) await writeScan(tabId, scan);
+  });
+}
+
+/** Mark every item whose URL matches `url` (or is a segment of it) as gone. */
+async function markUnavailable(tabId, url, reason) {
+  return withScanLock(tabId, async () => {
+    const scan = await readScan(tabId);
+    const normalized = normalizeUrl(url);
+    const base = segmentDir(url);
+    const seg = SEGMENT_EXT.test(url);
+    let touched = false;
+    for (const item of scan.items) {
+      if (item.status === "gone") continue;
+      const match = item.normalized === normalized || (seg && segmentDir(item.url) === base);
+      if (!match) continue;
+      item.status = "gone";
+      item.note = reason;
+      touched = true;
+    }
+    if (touched) await writeScan(tabId, scan);
+  });
+}
+
+/**
+ * The directory a media URL lives in, plus its playlist stem.
+ *
+ * HLS/DASH segments sit next to their playlist (`/hls/v0/seg3.ts` beside
+ * `/hls/v0/index.m3u8`), so the directory is a good-enough identity for
+ * "this segment belongs to that stream".
+ */
+function segmentDir(url) {
+  try {
+    const u = new URL(url);
+    const path = u.pathname.replace(/\/[^/]*$/, "/");
+    return `${u.origin}${path}`;
+  } catch {
+    return "";
+  }
+}
 
 function headerValue(headers, name) {
   if (!headers) return "";
@@ -1095,7 +1344,7 @@ async function rescanTab(tabId) {
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (changeInfo.status !== "loading") return;
   try {
-    await chrome.storage.session.remove(SCAN_PREFIX + tabId);
+    await withScanLock(tabId, () => chrome.storage.session.remove(SCAN_PREFIX + tabId));
     await chrome.action.setBadgeText({ tabId, text: "" });
   } catch {
     /* tab closed */
@@ -1504,16 +1753,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 /** Attach a DRM reason to the matching item, or to every item in the tab. */
 async function markDrm(tabId, msg) {
-  const scan = await readScan(tabId);
-  const normalized = msg.url ? normalizeUrl(msg.url) : "";
-  let touched = false;
-  for (const item of scan.items) {
-    if (normalized && item.normalized !== normalized) continue;
-    item.drm = { code: ERROR.DRM, message: `unsupported: DRM (${msg.reason})`, reason: msg.reason };
-    item.status = "unsupported";
-    touched = true;
-  }
-  if (touched) await writeScan(tabId, scan);
+  return withScanLock(tabId, async () => {
+    const scan = await readScan(tabId);
+    const normalized = msg.url ? normalizeUrl(msg.url) : "";
+    let touched = false;
+    for (const item of scan.items) {
+      if (normalized && item.normalized !== normalized) continue;
+      item.drm = { code: ERROR.DRM, message: `unsupported: DRM (${msg.reason})`, reason: msg.reason };
+      item.status = "unsupported";
+      touched = true;
+    }
+    if (touched) await writeScan(tabId, scan);
+  });
 }
 
 // ---------------------------------------------------------------------------

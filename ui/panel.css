@@ -583,6 +583,28 @@ body.is-scanning .scan-pip {
   box-shadow: var(--glow-accent);
 }
 
+/* A URL the network proved dead (403/404/expired): it is kept in the list — so
+   the row does not blink away mid-page — but struck through, dimmed and pushed
+   below the live rows. It is a record of what was found, not an offer. */
+.item.is-gone {
+  opacity: 0.6;
+  border-style: dashed;
+}
+
+.item.is-gone .item__title {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  color: var(--muted);
+}
+
+.item.is-gone .item__thumb {
+  filter: grayscale(1);
+}
+
+.item.is-gone .item__thumb::after {
+  opacity: 0.5;
+}
+
 .item__thumb {
   position: relative;
   width: 46px;

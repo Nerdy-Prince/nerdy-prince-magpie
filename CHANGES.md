@@ -3,6 +3,48 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.1.0 — 2026-12-08 — Preview & Lifecycle
+
+A correctness pass on the preview player and on how videos are tracked while a
+page keeps loading and playing.
+
+### Fixed
+- **The hover preview played, then vanished (the big one).** The preview window
+  is placed *outside* its row, clear of the action buttons, but the pointer guard
+  tested the row's own rectangle — so the moment the user drifted toward the
+  picture to watch it, the window closed. There is now a single presence model:
+  the row, the window, and the gap between them all count as "still watching",
+  and reaching a control is no longer a reason to leave. Reproduced against a
+  real HLS source and verified across a full pointer drift.
+- **Lost detections under concurrent load.** Every sighting did a
+  read-modify-write of the tab's scan results, and webRequest fires them one per
+  request. Two overlapping sightings read the same snapshot, so the second write
+  silently discarded the first — genuine finds were dropped, and a 403/404 could
+  be stepped over by a later write. Scan mutations are now serialized per tab, so
+  nothing is lost and dead-URL verdicts always land. Locked by a test.
+- **A post-response abort marked healthy URLs as dead.** The classic MSE facade
+  aborts a range read *after* the 200 arrived; that abort was read as the URL
+  dying, striking live rows through. A request that already answered is now
+  excluded from the dead-URL verdict.
+- **Preview did not start playing (frozen first frame).** Chrome refuses unmuted
+  autoplay in a fresh side panel, so the preview sat still until a click. It now
+  starts muted and restores sound the moment playback is running; a preview the
+  user muted stays muted.
+- **Unreachable rows were not visibly marked.** The `is-gone` state was toggled
+  in JS but had no styling. Dead rows are now struck through, dimmed, grayscaled,
+  dashed-bordered and sorted to the bottom.
+- **Dead rows were still action-able.** Opening the screening room on a gone
+  item, or leaving it open when its URL died mid-watch, is now refused/closed.
+- **The fullscreen button was a dead control** in the side panel, where the
+  Fullscreen API is refused; it now appears only where fullscreen is available.
+- **List flicker.** A burst of scan writes re-rendered the whole list once per
+  write; renders are now coalesced to one per frame.
+
+### Changed
+- Test count: **139** (was 137).
+
+---
+
 ## 3.0.0 — 2026-12-08 — Magpie
 
 Renamed from *NerdyPrince Video Grabber* to **Magpie**; interface rebuilt; a set of
