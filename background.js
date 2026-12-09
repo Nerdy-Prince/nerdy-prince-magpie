@@ -279,7 +279,11 @@ async function writeScan(tabId, entry) {
 
 async function updateBadge(tabId, items) {
   try {
-    const count = items ? items.length : 0;
+    // The badge is the panel's promise: its number must equal the rows the panel
+    // will draw. A `blob:` placeholder (and any address-less sighting) is not a
+    // row, so it must not be counted — otherwise the badge says "3" over an empty
+    // list while the page's real streams are still being discovered.
+    const count = (items || []).filter((i) => i && !i.placeholder && i.url).length;
     await chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" });
     await chrome.action.setBadgeBackgroundColor({ tabId, color: "#2f6f4f" });
   } catch {
@@ -296,6 +300,23 @@ async function updateBadge(tabId, items) {
  */
 const VOLATILE_PARAMS = /^(token|t|sig|signature|sign|expires?|exp|hdntl|hdnts|hash|h|key|auth|authorization|policy|st|se|sp|sv|sr|skoid|x-amz-[a-z-]+|x-goog-[a-z-]+|__token__|md5|ts|_|cb|cachebust|rand|nonce)$/i;
 
+/**
+ * The first long numeric id inside a URL — the page's own handle for its media.
+ *
+ * A page that publishes a still image for a video almost always names it after
+ * the same media id it uses for the stream: Twitter's
+ * `/amplify_video_thumb/2130335162206449664/img/x.jpg` beside
+ * `/amplify_video/2130335162206449664/pl/y.m3u8` is the canonical case. That
+ * shared id is what lets a poster be attached to the *right* row on a page with
+ * a dozen players, instead of whichever row arrived first. A short or
+ * coincidental overlap deliberately does not count (8+ digits): showing one
+ * video's still on another's row would be a lie, and a missing thumbnail is far
+ * better than a wrong one.
+ */
+function idTokenOf(url) {
+  const m = String(url || "").match(/\d{8,}/);
+  return m ? m[0] : "";
+}
 /** Long opaque values (base64/hex blobs) are signatures, not selectors. */
 function looksOpaque(value) {
   return typeof value === "string" && value.length >= 28 && /^[A-Za-z0-9_\-.:=+/]+$/.test(value);
@@ -352,8 +373,48 @@ async function addDetectedLocked(tabId, incoming) {
   // blob: URLs are NEVER offered for download. We record only that a player
   // exists, so the panel can explain that the real URL will appear once the
   // underlying network requests are seen.
+  //
+  // One placeholder per *video*, not one per tab: a feed (Twitter's timeline is
+  // the case this exists for) holds several players at once, each with its own
+  // still image, and each real stream must be able to claim its own poster when
+  // it arrives. Identity is the media id the page put in the poster URL, which
+  // repeats in the stream URL; a blob with no recognisable id gets one shared
+  // anonymous slot rather than a row that can never be matched.
   if (incoming.isBlob) {
-    if (scan.items.some((i) => i.placeholder)) return null;
+    const posterId = idTokenOf(incoming.poster);
+    const key = posterId ? `id:${posterId}` : "anon";
+    const existing = scan.items.find((i) => i.placeholder && (i.posterId ? `id:${i.posterId}` : "anon") === key);
+    if (existing) {
+      // The player re-reported itself (a re-scan, a resize): its still image is
+      // the only field that can have appeared since, so update only that.
+      if (incoming.poster && !existing.poster) {
+        existing.poster = incoming.poster;
+        await writeScan(tabId, scan);
+      }
+      return null;
+    }
+
+    // The other order: the page fetched its stream *before* this frame reported
+    // the element (a late-injected content script, or a re-scan after playback
+    // began). Rather than park a placeholder nothing will ever claim, the poster
+    // and duration are handed straight to the row that already owns this id.
+    if (posterId) {
+      const row = scan.items.find((i) => !i.placeholder && i.posterId === posterId);
+      if (row) {
+        let touched = false;
+        if (incoming.poster && !row.poster) {
+          row.poster = incoming.poster;
+          touched = true;
+        }
+        if (incoming.duration && !row.duration) {
+          row.duration = incoming.duration;
+          touched = true;
+        }
+        if (touched) await writeScan(tabId, scan);
+        return null;
+      }
+    }
+
     const item = {
       id: `blob_${tabId}_${Date.now().toString(36)}`,
       tabId,
@@ -363,11 +424,17 @@ async function addDetectedLocked(tabId, incoming) {
       normalized: "",
       kind: "unresolved",
       placeholder: true,
+      posterId,
       // A blob player has no name of its own, so the page title is the one
       // label that tells the user which page it belongs to.
       title: incoming.pageTitle || incoming.title || "",
+      // The element usually carries the page-generated still (Twitter's amplify
+      // poster, say) and sometimes a duration. They are kept here because the
+      // real stream request that replaces this placeholder is a bare m3u8/mp4
+      // fetch with neither, so this is the only chance to capture them.
+      poster: incoming.poster || "",
+      duration: incoming.duration || 0,
       variants: [],
-      duration: 0,
       drm: null,
       status: "resolving",
       note: "This player feeds MediaSource from a blob: URL. The real media URL appears here once its network requests are seen.",
@@ -392,6 +459,12 @@ async function addDetectedLocked(tabId, incoming) {
     }
     if (incoming.duration && !existing.duration) {
       existing.duration = incoming.duration;
+      touched = true;
+    }
+    // A later sighting can carry a poster the first one lacked (and vice-versa),
+    // so the row keeps the still image once it has one from any source.
+    if (incoming.poster && !existing.poster) {
+      existing.poster = incoming.poster;
       touched = true;
     }
     const named = incoming.itemTitle || incoming.title;
@@ -429,6 +502,7 @@ async function addDetectedLocked(tabId, incoming) {
   }
 
   const cls = classify({ url: incoming.url, contentType: incoming.contentType || "" });
+  const explicitTitle = incoming.itemTitle || incoming.title || "";
   const item = {
     id: `it_${tabId}_${Math.random().toString(36).slice(2, 10)}`,
     tabId,
@@ -437,20 +511,46 @@ async function addDetectedLocked(tabId, incoming) {
     url: incoming.url,
     normalized,
     kind: cls.kind,
-    title: incoming.itemTitle || incoming.title || guessTitle(incoming.url),
+    title: explicitTitle || guessTitle(incoming.url),
     variants: [],
     duration: incoming.duration || 0,
     drm: incoming.drm || null,
     status: "ready",
     note: "",
     poster: incoming.poster || "",
+    // The page's own id for this media, taken from the URL it fetched. It is
+    // what lets this row claim the right blob placeholder (and therefore the
+    // right still image) on a page with several players.
+    posterId: idTokenOf(incoming.poster) || idTokenOf(incoming.url),
     contentType: incoming.contentType || "",
     sources: [incoming.source || "dom"],
     discoveredAt: Date.now(),
   };
   // The real URL for a page whose player was flagged as a blob source: that
   // placeholder has served its purpose, so it is retired rather than lingering.
-  scan.items = scan.items.filter((i) => !i.placeholder);
+  // It may still be the only place the page's poster, title and duration were
+  // ever seen (Twitter's blob element carries the poster, the m3u8 request does
+  // not), so those are carried onto the real row rather than thrown away with it.
+  //
+  // Retirement is matched, not blind: on a page with several players the stream
+  // claims the placeholder that shares its media id, so each row gets its own
+  // still image. A stream whose id matches no placeholder (an ad, a player whose
+  // element was never seen) retires the anonymous slot if there is one, and
+  // otherwise simply joins the list — no unrelated row is claimed for it.
+  const mine = item.posterId;
+  const placeholders = scan.items.filter((i) => i.placeholder);
+  const claimed =
+    (mine && placeholders.find((i) => i.posterId === mine)) ||
+    (placeholders.length === 1 ? placeholders[0] : null);
+  if (claimed) {
+    if (!item.poster && claimed.poster) item.poster = claimed.poster;
+    if (!item.duration && claimed.duration) item.duration = claimed.duration;
+    // Only when this sighting had no name of its own: an explicit `itemTitle`
+    // (a `<video title>` or the label the page gave the element) outranks the
+    // generic page title, but a bare guessed filename must not.
+    if (!explicitTitle && claimed.title) item.title = claimed.title;
+    scan.items = scan.items.filter((i) => i !== claimed);
+  }
   scan.items.push(item);
   if (incoming.pageUrl) scan.pageUrl = incoming.pageUrl;
   await writeScan(tabId, scan);
@@ -557,6 +657,17 @@ chrome.webRequest.onResponseStarted.addListener(
     // stream it belongs to is alive, which `noteStreamAlive` records.
     if (!isDownloadableCandidate(details.url) && cls.kind !== "hls" && cls.kind !== "dash") {
       noteStreamAlive(details.tabId, details.url);
+      return;
+    }
+
+    // A response that failed is not a usable source, so it must never *create* a
+    // row: a 403/404 answers "this address is dead", not "here is a video". It
+    // only demotes a row that already exists (the URL was working earlier and
+    // has since expired), which is what the struck-through state is for. Creating
+    // rows from failures was exactly the "videos appear before they can be used"
+    // the user hit — a dead ad request would sit in the list looking clickable.
+    if (status >= 400) {
+      markUnavailable(details.tabId, details.url, `HTTP ${status}`).catch(() => {});
       return;
     }
 

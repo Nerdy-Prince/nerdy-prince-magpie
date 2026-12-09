@@ -3,6 +3,57 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.2.0 — 2026-12-09 — Only list what actually works
+
+Videos are now listed at the moment they become usable — playable, previewable,
+downloadable — and never before. This is the bug reported from Twitter/X: a feed
+of `<video>` elements fed by MediaSource showed up as a list of rows that could
+not be previewed or downloaded, because their real stream had not been fetched
+yet.
+
+### Fixed
+- **Rows appeared before they were usable (the reported bug).** A `blob:`
+  MediaSource player (Twitter's amplify player, and every MSE facade like it) is
+  recorded as a placeholder with no address and is **not drawn as a row**. The
+  real `.m3u8`/`.mp4` becomes a row the instant the page fetches it, ready to
+  preview and download. The placeholder still exists in the scan, so detection is
+  never lost while a stream is still hidden.
+- **The panel never live-updated from the scan (big one).** `chrome.storage.onChanged`
+  passes the area *name* as a string (`"session"`, `"local"`), but the panel
+  compared it to the `chrome.storage.session` *object* — always false. The
+  service worker deliberately relies on that one channel for scan updates, so
+  every detection made while the panel was open was invisible until a reload or
+  a manual rescan. This is the "detection / refresh rate is broken" symptom;
+  rows now appear within a frame of the stream being fetched.
+- **A failed response created a row.** A 403/404 answering an ad or an expired
+  link used to have `onResponseStarted` add it as a "video" that could never be
+  downloaded. A failure now only *demotes* a URL that was already working (the
+  struck-through state) and never creates one.
+- **One placeholder per tab broke multi-player pages.** A feed holds several
+  players, each with its own still image. Placeholders are now per video,
+  identified by the media id the page repeats across its poster and stream URLs.
+- **Posters were thrown away with the placeholder.** Twitter states the still on
+  the `<video poster>` element, not on the `.m3u8` request. The poster (and
+  duration) are now carried from the placeholder onto the real row, in either
+  order — stream-then-element or element-then-stream — and matched on the media
+  id so each row gets its *own* still, never a neighbour's.
+- **The badge count disagreed with the list.** It counted placeholders, so it
+  read "3" above an empty list. It now counts exactly the rows the panel draws.
+
+### Added
+- An honest empty state: a page with only blob players says «ویدیو هست، نشانی
+  هنوز نه» and the status line says how many players were found, instead of
+  claiming nothing was detected.
+
+### Tests
+- 4 new unit tests for the placeholder lifecycle (created, reused, retired,
+  matched by media id, reverse order), and a failed-response test that proves a
+  404 never creates a row.
+- A new browser acceptance group `(a2)` against a faithful Twitter-shaped feed
+  fixture: **12/12** — no row while only placeholders exist, two rows with
+  distinct correct posters and enabled Download once the streams are fetched,
+  and no placeholder left behind.
+
 ## 3.1.0 — 2026-12-08 — Preview & Lifecycle
 
 A correctness pass on the preview player and on how videos are tracked while a

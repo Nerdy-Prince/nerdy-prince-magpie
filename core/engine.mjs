@@ -544,6 +544,15 @@ export async function runLive(plan, store, name, opts = {}) {
   const maxBytes = opts.maxBytes > 0 ? opts.maxBytes : 0;
   const maxMs = opts.maxMs > 0 ? opts.maxMs : 6 * 60 * 60 * 1000;
 
+  // An explicit, positive poll interval wins; anything else (0, negative, or
+  // absent — the documented "engine default") follows the playlist's own
+  // target duration. `?? pollDelay(media)` looked right but `0 ?? x` is `0`, so
+  // the shipped default (`pollIntervalMs: 0`) made `sleep(0)` a hot loop: the
+  // playlist was re-read ~250 times a second, the recorder pinned a core, and
+  // an abort arriving mid-poll escaped as a thrown AbortError instead of the
+  // ordinary "aborted" stop the caller expects.
+  const fixedPoll = Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0 ? opts.pollIntervalMs : 0;
+
   const seen = new Set();
   let written = 0;
   let recorded = 0;
@@ -559,15 +568,26 @@ export async function runLive(plan, store, name, opts = {}) {
       }
 
       // Re-reading every pass is the point: the playlist is the only source of
-      // truth about what exists right now.
-      const text = await request(plan.mediaUrl, reqOpts).then((r) => readText(r));
+      // truth about what exists right now. A stop arriving here is an ordinary
+      // ending, not a failure: read it as such instead of letting the abort
+      // escape as a thrown error out of the whole recording.
+      let text;
+      try {
+        text = await request(plan.mediaUrl, reqOpts).then((r) => readText(r));
+      } catch (err) {
+        if (opts.signal && opts.signal.aborted) {
+          stopReason = "aborted";
+          break;
+        }
+        throw err;
+      }
       const media = parsePlaylist(text, plan.mediaUrl);
       if (!media.segments.length) {
         if (!media.isLive) {
           stopReason = "endlist";
           break;
         }
-        await sleep(opts.pollIntervalMs ?? pollDelay(media));
+        await sleep(fixedPoll || pollDelay(media));
         continue;
       }
 
@@ -622,7 +642,7 @@ export async function runLive(plan, store, name, opts = {}) {
         break;
       }
 
-      await sleep(opts.pollIntervalMs ?? pollDelay(media));
+      await sleep(fixedPoll || pollDelay(media));
     }
 
     return {

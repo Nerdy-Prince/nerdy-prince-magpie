@@ -167,6 +167,9 @@ export function resolveBrowser() {
     "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
     "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
     "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+    `${process.env.HOME || ""}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`,
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   ];
   const found = candidates.find((p) => p && fs.existsSync(p));
@@ -226,6 +229,11 @@ export async function launchWithExtension({
     `--disable-extensions-except=${extensionDir}`,
     "--no-first-run",
     "--no-default-browser-check",
+    // Ubuntu 23.10+ disables unprivileged user namespaces via AppArmor, so the
+    // Chromium sandbox refuses to start ("No usable sandbox!") and the browser
+    // dies before serving the devtools port. This is a throwaway test profile on
+    // an isolated data dir, never the user's browser, so the sandbox is dropped.
+    "--no-sandbox",
     "--disable-search-engine-choice-screen",
     "--disable-background-networking",
     "--disable-features=DisableLoadExtensionCommandLineSwitch,MediaRouter,CalculateNativeWinOcclusion",

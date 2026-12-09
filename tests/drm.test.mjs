@@ -266,3 +266,170 @@ test("the download handoff is persisted in session storage, not a module variabl
   assert.ok(entry, "a handoff record was written to session storage");
   assert.equal(entry.blobUrl, "blob:np/1");
 });
+
+// --------------------------------------------------------------------------- scan lifecycle
+
+/**
+ * The "videos appear before they can be used" case (measured on Twitter/X).
+ *
+ * A page whose player feeds MediaSource from a `blob:` URL reports only the
+ * blob; the real `.m3u8` arrives later as a plain network request. The blob
+ * must become a placeholder in the scan — present, so the real URL can replace
+ * it, but addressed nowhere — and the panel must not draw it as a row. When the
+ * real request lands, the placeholder is retired and its poster/title/duration
+ * are carried onto the real item.
+ */
+test("a blob: player is recorded as a placeholder and retired by the real URL", async () => {
+  const tabId = 41;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+
+  // 1. The blob sighting: a placeholder, with the page poster/title it carried.
+  const blob = await send(
+    {
+      type: "DETECTED",
+      url: "blob:https://page.test/abc",
+      isBlob: true,
+      pageUrl: "https://page.test/watch",
+      pageTitle: "A page title",
+      poster: "https://img.test/poster.jpg",
+    },
+    sender
+  );
+  assert.ok(blob.ok, "the blob is accepted");
+
+  let scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items.length, 1);
+  const placeholder = scan.items[0];
+  assert.equal(placeholder.placeholder, true, "stored as a placeholder");
+  assert.equal(placeholder.url, "", "no address to offer");
+  assert.equal(placeholder.poster, "https://img.test/poster.jpg", "the poster is kept");
+
+  // 2. The real stream is fetched: the placeholder retires and hands its
+  //    poster/title to the row that can actually be used.
+  const real = await send(
+    { type: "DETECTED", url: "https://cdn.test/v/stream.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/watch" },
+    sender
+  );
+  assert.ok(real.ok);
+
+  scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items.length, 1, "the placeholder was retired, not accumulated");
+  const item = scan.items[0];
+  assert.equal(item.placeholder, undefined, "the row is a real source");
+  assert.equal(item.url, "https://cdn.test/v/stream.m3u8");
+  assert.equal(item.kind, "hls");
+  assert.equal(item.poster, "https://img.test/poster.jpg", "the poster survived the handover");
+  assert.equal(item.title, "A page title", "the page title was carried over");
+});
+
+test("a second blob sighting does not stack placeholders", async () => {
+  const tabId = 42;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await send({ type: "DETECTED", url: "blob:https://page.test/1", isBlob: true, pageUrl: "https://page.test/" }, sender);
+  await send({ type: "DETECTED", url: "blob:https://page.test/2", isBlob: true, pageUrl: "https://page.test/" }, sender);
+  const scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items.filter((i) => i.placeholder).length, 1, "one placeholder per page");
+});
+
+/**
+ * A feed (Twitter's timeline) holds several players at once. Each stream must
+ * claim the still image that belongs to it — matched on the media id the page
+ * repeats in both URLs — never whichever placeholder happens to be first.
+ */
+test("each stream claims its own poster on a page with several players", async () => {
+  const tabId = 43;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const posterFor = (id) => `https://img.test/thumb/${id}/img/x.jpg`;
+
+  await send({ type: "DETECTED", url: "blob:https://page.test/a", isBlob: true, pageUrl: "https://page.test/", poster: posterFor("1111111111111111111") }, sender);
+  await send({ type: "DETECTED", url: "blob:https://page.test/b", isBlob: true, pageUrl: "https://page.test/", poster: posterFor("2222222222222222222") }, sender);
+
+  let scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items.filter((i) => i.placeholder).length, 2, "two players, two placeholders");
+
+  // The second video's stream is fetched first. It must take the second poster.
+  await send(
+    { type: "DETECTED", url: "https://video.test/amplify_video/2222222222222222222/pl/v.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  const second = scan.items.find((i) => (i.url || "").includes("2222222222222222222"));
+  assert.ok(second, "the second stream is a row");
+  assert.equal(second.poster, posterFor("2222222222222222222"), "it got its own still, not the first player's");
+  assert.equal(scan.items.filter((i) => i.placeholder).length, 1, "only its own placeholder was retired");
+
+  // Now the first stream arrives: the remaining placeholder is the right one.
+  await send(
+    { type: "DETECTED", url: "https://video.test/amplify_video/1111111111111111111/pl/v.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  const first = scan.items.find((i) => (i.url || "").includes("1111111111111111111"));
+  assert.equal(first.poster, posterFor("1111111111111111111"));
+  assert.equal(scan.items.filter((i) => i.placeholder).length, 0, "no placeholders left behind");
+});
+
+/** The reverse order: the stream was seen first, the element reports later. */
+test("a late blob report hands its poster to the row already on screen", async () => {
+  const tabId = 44;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const id = "3333333333333333333";
+
+  await send(
+    { type: "DETECTED", url: `https://video.test/amplify_video/${id}/pl/v.m3u8`, contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  let scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items[0].poster || "", "", "no poster yet");
+
+  await send(
+    { type: "DETECTED", url: `blob:https://page.test/${id}`, isBlob: true, pageUrl: "https://page.test/", poster: `https://img.test/thumb/${id}/img/x.jpg` },
+    sender
+  );
+  scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items.length, 1, "no orphan placeholder was created");
+  assert.equal(scan.items[0].poster, `https://img.test/thumb/${id}/img/x.jpg`, "the row got the poster");
+});
+
+/**
+ * A 403/404 must never turn into a row. It can only demote a URL that had
+ * already been seen working — that is the struck-through state.
+ */
+test("a failed response demotes an existing row but never creates one", async () => {
+  const tabId = 45;
+  const dead = "https://cdn.test/ads/dead.mp4";
+
+  // First: a failure for a URL never seen working.
+  base.events.completed.fire(
+    {
+      tabId,
+      requestId: "req-1",
+      url: dead,
+      statusCode: 404,
+      type: "media",
+      responseHeaders: [{ name: "content-type", value: "video/mp4" }],
+    },
+    ["responseHeaders"]
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  let scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan ? scan.items.length : 0, 0, "no row from a failure");
+
+  // Then: the same URL served a good response, so it becomes a row...
+  await send(
+    { type: "DETECTED", url: dead, contentType: "video/mp4", pageUrl: "https://page.test/" },
+    { tab: { id: tabId }, frameId: 0 }
+  );
+  scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items.length, 1);
+  assert.equal(scan.items[0].status, "ready");
+
+  // ...and only then a 410 can mark it gone.
+  base.events.completed.fire(
+    { tabId, requestId: "req-2", url: dead, statusCode: 410, type: "media", responseHeaders: [] },
+    ["responseHeaders"]
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items[0].status, "gone", "an expired row is struck through");
+});

@@ -1,0 +1,77 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Feed with blob players</title></head>
+<body style="font:14px sans-serif;background:#111;color:#ddd">
+  <!--
+    A Twitter-shaped page, kept as a fixture because it is the exact shape that
+    produced the "videos appear before they can be used" bug:
+
+      * each post holds a <video poster="…/@id/img/…">, so the page states a
+        still image but NOT the stream;
+      * the stream is fetched by the page's own script and appended to a
+        MediaSource, so the element's src is only ever a blob: URL;
+      * the real .m3u8 request happens LATER than the element report.
+
+    A correct extension therefore sees the blob first (which must not become a
+    row), then the real playlist (which must become one row, carrying the poster
+    that only the blob element knew about).
+  -->
+  <h1>Feed</h1>
+  <div id="feed"></div>
+
+  <script>
+    // Two posts, two videos, two distinct media ids — the multi-player case that
+    // a single per-tab placeholder gets wrong. The stream URL carries the same
+    // id the poster does (`?v=<id>`), exactly as Twitter's amplify URLs do, which
+    // is what lets each poster be matched to its own row.
+    const POSTS = [
+      { id: '900000000000000001', stream: '/hls_ts/master.m3u8?v=900000000000000001' },
+      { id: '900000000000000002', stream: '/hls_fmp4/master.m3u8?v=900000000000000002' },
+    ];
+
+    for (const post of POSTS) {
+      // A real poster derived from the media id, so the extension can match each
+      // still to its stream on the shared id — the Twitter amplify shape.
+      const poster = `https://pbs.twimg.com/amplify_video_thumb/${post.id}/img/x.jpg`;
+      const card = document.createElement('article');
+      card.style.margin = '0 0 24px';
+      card.innerHTML =
+        `<p>post ${post.id}</p>` +
+        `<video controls width="360" poster="${poster}" preload="none"></video>`;
+      document.getElementById('feed').appendChild(card);
+    }
+
+    // Each player attaches a blob: src immediately, so the element reports
+    // itself before any media is fetched. The real playlist is fetched lazily
+    // (the Twitter behaviour that made rows appear before they were usable):
+    // either when the user presses play, or after `window.__feedLoad()` is
+    // called. An empty MediaSource cannot play, so `play()` must not be the only
+    // trigger — the test drives `__feedLoad` for exactly that reason.
+    const videos = [...document.querySelectorAll('video')];
+    const started = new Set();
+
+    async function load(i) {
+      if (started.has(i)) return;
+      started.add(i);
+      const post = POSTS[i];
+      // A plain fetch of the real playlist is what the extension observes. Only
+      // the master is fetched, as a real player would when it starts: the media
+      // playlist is then pulled by hls.js from inside the blob, which the page
+      // never sees as its own request.
+      await fetch(post.stream, { cache: 'no-store' }).catch(() => {});
+    }
+
+    window.__feedLoad = async (i) => {
+      if (i == null) { for (let k = 0; k < POSTS.length; k++) await load(k); return POSTS.length; }
+      await load(i);
+      return 1;
+    };
+
+    videos.forEach((v, i) => {
+      const ms = new MediaSource();
+      v.src = URL.createObjectURL(ms);
+      v.addEventListener('play', () => { void load(i); });
+    });
+  </script>
+</body>
+</html>

@@ -409,6 +409,111 @@ try {
     for (const p of [framePage, shadowPage, msePage]) await closePage(browser, p);
   }
 
+  // -- (a2) the "appears before it is usable" case --------------------------
+  if (wants("(a2) usable rows")) {
+    group("(a2) a blob-only player is not listed until its real stream is usable");
+
+    // This is the exact shape that was reported from Twitter/X: a feed of
+    // <video poster> elements fed by MediaSource, whose real .m3u8 requests only
+    // happen when the user plays them. The real side panel is used because the
+    // assertions are about what the panel draws, and it is the only panel bound
+    // to the page under test.
+    const feedPage = await openTestPage(browser, "/pages/feed.html");
+    const feedUrl = `${BASE_URL}/pages/feed.html`;
+    const panel = await openSidePanel(browser, { pageUrl: feedUrl });
+    const feedTab = await tabIdFor(panel, feedUrl);
+
+    // Give the content script a beat to report the two players.
+    let feedScan = [];
+    for (let i = 0; i < 20; i++) {
+      feedScan = await scanNow(panel, feedTab);
+      if (feedScan.length >= 2) break;
+      await sleep(400);
+    }
+    const placeholders = feedScan.filter((i) => i.placeholder);
+    check(
+      "the two blob players are detected and recorded as placeholders",
+      placeholders.length === 2,
+      `${placeholders.length} placeholder(s) of ${feedScan.length} item(s)`
+    );
+    check(
+      "no placeholder is offered as a download",
+      placeholders.every((i) => !i.url),
+      placeholders.map((i) => `${i.kind}:${i.url || "(no url)"}`).join(", ")
+    );
+    check(
+      "each placeholder kept the poster only its element knew about",
+      placeholders.every((i) => /^https:\/\/pbs\.twimg\.com\//.test(i.poster || "")),
+      placeholders.map((i) => i.poster || "(none)").join(", ")
+    );
+
+    // Nothing is usable yet, so the panel must draw NO rows — this is the bug.
+    const beforeRows = await panel.evalSync("document.querySelectorAll('#items li.item').length");
+    check("the panel lists no row while only blob placeholders exist", beforeRows === 0, `${beforeRows} row(s)`);
+
+    const summary = await panel.evalSync("(document.getElementById('scan-summary')||{}).textContent || ''");
+    check(
+      "the panel says a player was found rather than 'nothing found'",
+      /پخش‌کننده/.test(summary),
+      JSON.stringify(summary.trim())
+    );
+    const emptyText = await panel.evalSync("(document.getElementById('items-empty')||{}).textContent || ''");
+    check(
+      "the empty state explains that the address is not exposed yet",
+      /نشانی/.test(emptyText),
+      JSON.stringify(emptyText.replace(/\s+/g, " ").trim().slice(0, 80))
+    );
+
+    // Now the page fetches both real playlists: the rows must appear, each
+    // carrying the poster of its own placeholder.
+    const loaded = await feedPage.evaluate("return await window.__feedLoad();");
+    check("the fixture fetched both real playlists", loaded === 2, `${loaded} fetched`);
+
+    let rows = 0;
+    for (let i = 0; i < 40; i++) {
+      rows = await panel.evalSync("document.querySelectorAll('#items li.item').length");
+      if (rows >= 2) break;
+      await sleep(500);
+    }
+    check("both usable streams become rows once the page fetches them", rows === 2, `${rows} row(s)`);
+
+    const mapped = await panel.evalSync(`
+      JSON.stringify([...document.querySelectorAll('#items li.item')].map(r => ({
+        proto: (r.querySelector('.item__proto')||{}).textContent || '',
+        hasThumb: r.querySelector('.item__thumb').classList.contains('has-thumb'),
+        img: (r.querySelector('.item__thumb-img')||{}).src || '',
+        disabled: !!(r.querySelector('.download-btn')||{}).disabled,
+      })))
+    `);
+    const rowInfo = JSON.parse(mapped);
+    check(
+      "each row is ready to download (not disabled)",
+      rowInfo.length === 2 && rowInfo.every((r) => r.disabled === false),
+      JSON.stringify(rowInfo)
+    );
+    check(
+      "each row shows a page poster it could only have learned from the blob element",
+      rowInfo.length === 2 && rowInfo.every((r) => /amplify_video_thumb/.test(r.img)),
+      JSON.stringify(rowInfo.map((r) => r.img))
+    );
+    check(
+      "the two posters are the two different stills, one per video",
+      new Set(rowInfo.map((r) => r.img)).size === 2,
+      JSON.stringify(rowInfo.map((r) => r.img))
+    );
+
+    // No placeholder may survive: two streams, two rows, nothing left waiting.
+    const finalScan = await scanNow(panel, feedTab);
+    check(
+      "no placeholder is left behind after both streams arrive",
+      finalScan.filter((i) => i.placeholder).length === 0,
+      `${finalScan.filter((i) => i.placeholder).length} placeholder(s) remain`
+    );
+
+    await closePage(browser, panel);
+    await closePage(browser, feedPage);
+  }
+
   // -- (b) downloads -------------------------------------------------------
   if (wants("(b) downloads")) {
     group("(b) every downloadable fixture completes byte-identically");

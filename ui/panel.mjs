@@ -31,6 +31,7 @@
 import { createPlayer } from "./player.mjs";
 import { parsePlaylist } from "../core/hls.mjs";
 import { KIND, classify, extOf, isAudioOnlyExt } from "../core/classify.mjs";
+import { grabStrip, sceneTimes, grabFrame } from "./frames.mjs";
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -86,6 +87,14 @@ const STR = {
   scanNothing: "چیزی پیدا نشد",
   scanNoTab: "برگهای برای خواندن نیست",
   found: (n) => `${FA_DIGITS.format(n)} منبع در این صفحه`,
+  /** Detected, but the page has not revealed a fetchable address yet. */
+  scanPending: (n) => `${FA_DIGITS.format(n)} پخش‌کننده پیدا شد · در انتظار نشانی`,
+
+  /** The empty list, said honestly: a blob player is present but has no address. */
+  itemsPendingTitle: "ویدیو هست، نشانی هنوز نه",
+  itemsPendingBody:
+    "این صفحه پخش‌کننده دارد اما نشانی خودِ فایل را هنوز پنهان نگه داشته است. " +
+    "به‌محض اینکه ویدیو را پخش کنی، همین‌جا با پیش‌نمایش و دانلود ظاهر می‌شود.",
 
   engineIdle: "آماده · منتظر دستور",
   engineBusy: (n) => `${FA_DIGITS.format(n)} دانلود در جریان`,
@@ -227,6 +236,11 @@ let tabTitle = "";
 let windowId = -1;
 let tabPinned = false;
 let scanItems = [];
+/** How many sources the scan knows about that are not rows yet (a `blob:`
+ *  MediaSource player whose real stream has not been fetched). They are counted
+ *  so the panel can say "detected, waiting" instead of pretending the page is
+ *  empty — and never drawn as rows. */
+let scanPending = 0;
 let jobs = [];
 let settings = { subfolder: "Magpie", concurrency: 4, liveMaxSec: 0 };
 
@@ -268,6 +282,10 @@ const peek = {
   /** True once a frame has actually started. */
   playing: false,
   ctrl: null,
+  /** The token whose filmstrip was already built, so it is never rebuilt. */
+  stripToken: -1,
+  /** Filmstrip bundles awaiting revocation when the window closes. */
+  stripFrames: [],
 };
 
 /** The screening room. */
@@ -432,13 +450,37 @@ function isPlaylistItem(item) {
   return kindOf(item) === "hls";
 }
 
-/** The scan stores more than the panel should show: unresolved blobs and DRM
- *  signals have no address to download, so they only appear when they still
- *  carry information the user needs (a DRM banner, a hidden source). */
+/**
+ * Should this scan item become a row?
+ *
+ * The rule is the user's own: a source is listed at the moment it is actually
+ * usable — playable, previewable, downloadable — and never before. In practice
+ * that means it must carry a real address to fetch.
+ *
+ * The case this exists for is a `blob:` MediaSource player (Twitter/X, and every
+ * other MSE facade). The content script reports the blob so the worker knows a
+ * player exists, and that becomes a `placeholder` item with no `url`. It is kept
+ * in the scan — the real media URL replaces it the instant the page fetches it —
+ * but it is deliberately NOT a row: a row with no address can only offer a
+ * disabled Preview and a disabled Download, which is exactly the "videos appear
+ * before they can be used" the user asked us to stop doing. When the page does
+ * fetch the real stream, `addDetected` retires the placeholder and this item
+ * arrives with a URL, so the row appears then, ready to work.
+ *
+ * DRM is the one deliberate exception: it does have a URL, it is genuinely on
+ * the page, and the row exists to say *why* it cannot be saved.
+ */
 function visibleItem(item) {
   if (!item || typeof item !== "object") return false;
-  const kind = item.kind;
-  if (kind === "unresolved") return !!(item.placeholder || item.drm);
+  // A `blob:` MSE player is never a row: it has no address, so no Preview and
+  // no Download. It stays in the scan (so the real URL replaces it the moment
+  // the page fetches it) but it never reaches the list.
+  if (item.placeholder) return false;
+  if (!str(item.url)) return false;
+  // An address we could not classify is shown only when it carries a DRM
+  // verdict, where the row's whole job is to explain the refusal; an
+  // extension-less or unrecognised URL is otherwise noise.
+  if (item.kind === "unresolved") return !!item.drm;
   return true;
 }
 
@@ -484,13 +526,19 @@ function renderSummary() {
   if (tabId < 0) label = STR.scanNoTab;
   else if (scanBusy) label = STR.scanBusy;
   else if (count > 0) label = STR.found(count);
+  // A page whose players only expose `blob:` sources has real videos that are
+  // not rows yet. Saying "nothing found" there was simply false: the panel saw
+  // them and is waiting for the flow behind them to be visible. The count stays
+  // honest — these are not offered, only acknowledged.
+  else if (scanPending > 0) label = STR.scanPending(scanPending);
   else label = STR.scanNothing;
   setScanLabel(label);
 
   const pip = el.scanSummary ? el.scanSummary.querySelector(".scan-pip") : null;
   // The pip is a "we are watching this page" lamp: it only earns its place
   // when there is something to watch or work in flight.
-  setHidden(pip, !(scanBusy || count > 0 || tabId >= 0));
+  setHidden(pip, !(scanBusy || count > 0 || scanPending > 0 || tabId >= 0));
+  el.scanSummary && el.scanSummary.classList.toggle("is-waiting", !count && scanPending > 0);
 
   setText(el.tabNote, tabId >= 0 && count > 0 ? String(count) : "");
   setTitle(el.tabNote, tabTitle || "");
@@ -577,6 +625,7 @@ function createItemRow(key) {
       peek: li.querySelector("[data-peek]"),
       peekSlot,
       idle: li.querySelector(".peek__idle"),
+      strip: li.querySelector("[data-peek-strip]"),
       previewBtn: li.querySelector(".preview-btn"),
       downloadBtn,
       liveBtn: li.querySelector(".live-btn"),
@@ -606,6 +655,26 @@ function bindListEvents() {
   const itemsList = el.items;
   if (!itemsList) return;
 
+  // Thumbnails are grabbed only for rows the user can actually see, one at a
+  // time. Without this every detection on a long page would fire its own fetch
+  // the moment it arrived — a lot of traffic for frames nobody looked at.
+  if (!thumbObserver && "IntersectionObserver" in window) {
+    thumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const node = entry.target;
+          const row = node && node.dataset ? itemRows.get(node.dataset.key) : null;
+          if (row) {
+            thumbObserver.unobserve(node);
+            onThumbVisible(row);
+          }
+        }
+      },
+      { root: document.querySelector(".views") || null, rootMargin: "120px" }
+    );
+  }
+
   const rowOf = (event) => {
     const node = event.target && event.target.closest ? event.target.closest(".item") : null;
     return node ? itemRows.get(node.dataset.key) : null;
@@ -613,32 +682,45 @@ function bindListEvents() {
   const peekTileOf = (event) =>
     event.target.closest && event.target.closest("[data-peek]");
 
-  itemsList.addEventListener("pointerover", (event) => {
-    const r = rowOf(event);
-    if (!r) return;
-    r.hovered = event.target;
-    // Hovering a control (or the picture itself) is presence, not a reason to
-    // leave: the window sits clear of the strip, so it never hides a button. The
-    // old "the pointer reached a control -> close" rule killed the window the
-    // instant the pointer crossed the row, which read as "it plays, then
-    // vanishes". The one exception is the rare clamped layout where the window
-    // really does cover the control under the pointer — then it must step aside
-    // or it would swallow the click. `peekWant` no-ops for a row already open.
-    if (peekBlocksControl(r, event.target, event.clientX, event.clientY)) {
-      if (peek.row === r) peekStop();
-    } else {
+  // `pointerenter` / `pointerleave` do NOT bubble, so a listener on the list
+  // only sees them for a descendant row during the CAPTURE phase. They are the
+  // honest hover signals — unlike `pointerover`, which also fires for every move
+  // between a row's own children — so the peek is opened and closed from them.
+  itemsList.addEventListener(
+    "pointerenter",
+    (event) => {
+      const r = rowOf(event);
+      if (!r) return;
       peekWant(r);
-    }
-  });
-  itemsList.addEventListener("pointerout", (event) => {
-    const r = rowOf(event);
-    if (!r) return;
-    const to = event.relatedTarget;
-    peekNotePoint(event);
-    if (to && r.li.contains(to)) return;
-    r.hovered = null;
-    peekDrop(r);
-  });
+    },
+    true
+  );
+  itemsList.addEventListener(
+    "pointerleave",
+    (event) => {
+      const r = rowOf(event);
+      if (!r) return;
+      peekNotePoint(event);
+      peekDrop(r);
+    },
+    true
+  );
+  // A pointer that arrives on one of the row's real controls is aiming at that
+  // control, so the window steps aside — it must never sit over the button the
+  // pointer is heading for. The peek slot is exempt: it carries role="button"
+  // because it opens the large preview, and hovering it is how the window is
+  // summoned in the first place.
+  itemsList.addEventListener(
+    "pointerover",
+    (event) => {
+      const r = rowOf(event);
+      if (!r) return;
+      r.hovered = event.target;
+      peekNotePoint(event);
+      if (overPeekControl(event.target) && peek.row === r) peekStop();
+    },
+    true
+  );
   itemsList.addEventListener("pointermove", (event) => {
     peekNotePoint(event);
     const r = rowOf(event);
@@ -648,7 +730,11 @@ function bindListEvents() {
   itemsList.addEventListener("focusin", (event) => {
     const r = rowOf(event);
     if (!r) return;
-    peekWant(r);
+    if (overPeekControl(event.target)) {
+      if (peek.row === r) peekStop();
+    } else {
+      peekWant(r);
+    }
   });
   itemsList.addEventListener("focusout", (event) => {
     const r = rowOf(event);
@@ -721,6 +807,7 @@ function updateItemRow(row, item) {
   renderItemActions(row);
   paintPeekTile(row);
   queueVariants(row);
+  queueThumb(row);
 }
 
 function isHiddenKind(kind) {
@@ -1039,6 +1126,234 @@ function applyVariants(row, res) {
   if (row.li.dataset.kind !== kindOf(item)) row.li.dataset.kind = kindOf(item);
 }
 
+/**
+ * Row thumbnails.
+ *
+ * The user wants to see what a video IS before hovering — a still frame in the
+ * row — then watch it play on hover, then open it large on click. A thumbnail
+ * is therefore grabbed once per URL, on demand, and cached.
+ *
+ * Cost control matters here because the user is on a metered connection:
+ *   * a page-provided `poster` is reused for free when the scan captured one;
+ *   * otherwise ONE frame is grabbed, and only for a row the user can actually
+ *     see (IntersectionObserver), one at a time, never more than the cache cap;
+ *   * the grab goes through the same same-origin localizer the peek uses, so it
+ *     can never taint a canvas or pull more than PEEK_MAX_BYTES.
+ */
+const thumbCache = new Map(); // item.url -> blob URL (kept until the panel closes)
+const THUMB_CACHE_MAX = 40;
+const thumbQueue = [];
+let thumbPump = 0;
+let thumbObserver = null;
+
+function thumbToken(row) {
+  return `${row.key}:${row.item ? row.item.url : ""}`;
+}
+
+/** Apply a poster/thumbnail image to a row's thumb box, if it has one. */
+function paintThumb(row, url) {
+  const box = row.refs.thumb;
+  if (!box || !url) return;
+  if (row.thumbUrl === url) return;
+  row.thumbUrl = url;
+  const img = document.createElement("img");
+  img.className = "item__thumb-img";
+  img.alt = "";
+  img.decoding = "async";
+  img.src = url;
+  box.insertBefore(img, box.firstChild);
+  box.classList.add("has-thumb");
+}
+
+function queueThumb(row) {
+  const item = row.item;
+  if (!item || !item.url) return;
+  // A page poster is free and already correct.
+  if (item.poster) {
+    paintThumb(row, item.poster);
+    return;
+  }
+  if (thumbCache.has(item.url)) {
+    paintThumb(row, thumbCache.get(item.url));
+    return;
+  }
+  if (row.thumbQueued || !thumbObserver) return;
+  if (kindOf(item) === "drm" || kindOf(item) === "hidden" || item.status === "gone") return;
+  row.thumbQueued = true;
+  thumbObserver.observe(row.li);
+}
+
+/** Called by the observer when a row first becomes visible. */
+function onThumbVisible(row) {
+  if (!row.thumbQueued || row.thumbWanted) return;
+  row.thumbWanted = true;
+  thumbQueue.push(row);
+  pumpThumbs();
+}
+
+function pumpThumbs() {
+  if (thumbPump || !thumbQueue.length) return;
+  thumbPump = setTimeout(async () => {
+    thumbPump = 0;
+    const row = thumbQueue.shift();
+    if (row && row.li.isConnected && row.item && !thumbCache.has(row.item.url)) {
+      await grabThumb(row);
+    }
+    pumpThumbs();
+  }, 120);
+}
+
+/** Grab one frame for a row and cache it. Bounded and self-aborting. */
+async function grabThumb(row) {
+  const item = row.item;
+  if (!item || !item.url) return;
+  const ctrl = new AbortController();
+  let live = true;
+  const ctx = { ctrl, urls: [], alive: () => live };
+  const timeout = setTimeout(() => {
+    live = false;
+    ctrl.abort();
+  }, 15000);
+
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  // The element must be genuinely rendered for Chrome to decode it; the class
+  // parks it out of the way without hiding it (a hidden video never decodes).
+  video.className = "capture-video";
+  video.setAttribute("aria-hidden", "true");
+  document.body.appendChild(video);
+
+  try {
+    // A finished download is the best source (offline, exact bytes).
+    const job = finishedJobFor(item.url);
+    let attached = false;
+    if (job) {
+      const file = await openJobFile(job).catch(() => null);
+      if (file) {
+        const ts = await looksLikeTs(job, file);
+        if (ts) {
+          const playlist = tsPlaylist(file, num(job.duration) || num(job.recordedSec));
+          ctx.urls.push(playlist.segment, playlist.playlist);
+          attachThumbHls(video, playlist.playlist, ctx);
+          attached = true;
+        } else {
+          const url = URL.createObjectURL(file);
+          ctx.urls.push(url);
+          video.src = url;
+          attached = true;
+        }
+      }
+    }
+    if (!attached) {
+      const kind = kindOf(item);
+      if (kind === "hls") {
+        const local = await lzLocalHls(ctx, item.url);
+        if (local) {
+          attachThumbHls(video, local, ctx);
+          attached = true;
+        }
+      } else {
+        const local = await lzLocalFile(ctx, item.url);
+        if (local && local.url) {
+          // Set src from inside the same task that produced it. The element is
+          // already in the document, so this starts a real load.
+          video.setAttribute("src", local.url);
+          attached = true;
+        } else if (local && local.playlist) {
+          attachThumbHls(video, local.playlist, ctx);
+          attached = true;
+        }
+      }
+    }
+  if (!attached) return;
+  // Do NOT call load() after setting src: load() resets the element to
+  // networkState HAVE_NOTHING and threw away the source we just set, which is
+  // why the grab always timed out at readyState 0. Setting src already starts
+  // the load; play() forces the decode, and the short settle lets currentSrc
+  // resolve before a frame is asked for.
+  video.play().catch(() => {});
+  await new Promise((r) => setTimeout(r, 300));
+  await waitCanPlay(video, 5000);
+  const url = await grabFrame(video, 1.5);
+  if (!url) return;
+    if (thumbCache.size >= THUMB_CACHE_MAX) {
+      const [oldestUrl, oldestBlob] = thumbCache.entries().next().value;
+      thumbCache.delete(oldestUrl);
+      try {
+        URL.revokeObjectURL(oldestBlob);
+      } catch (e) {
+        /* gone */
+      }
+    }
+    thumbCache.set(item.url, url);
+    if (row.li.isConnected && row.item && row.item.url === item.url) paintThumb(row, url);
+  } catch (e) {
+    /* a thumbnail is a nicety; never let it surface */
+  } finally {
+    clearTimeout(timeout);
+    live = false;
+    ctrl.abort();
+    try {
+      video.removeAttribute("src");
+      video.load();
+    } catch (e) {
+      /* detached */
+    }
+    if (video.parentNode) video.parentNode.removeChild(video);
+    for (const u of ctx.urls) {
+      if (!thumbCache.has(item.url) || thumbCache.get(item.url) !== u) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch (e) {
+          /* gone */
+        }
+      }
+    }
+  }
+}
+
+function attachThumbHls(video, url, ctx) {
+  const Hls = window.Hls;
+  if (!Hls || (Hls.isSupported && !Hls.isSupported())) return false;
+  let instance;
+  try {
+    instance = new Hls({ enableWorker: false, lowLatencyMode: false, maxBufferLength: 4, backBufferLength: 0 });
+  } catch (e) {
+    return false;
+  }
+  instance.on(Hls.Events.MEDIA_ATTACHED, () => instance.loadSource(url));
+  instance.on(Hls.Events.ERROR, (_e, data) => {
+    if (data && data.fatal) {
+      ctx.hls = instance;
+      instance.destroy();
+    }
+  });
+  ctx.hls = instance;
+  instance.attachMedia(video);
+  return true;
+}
+
+function waitCanPlay(video, timeoutMs) {
+  return new Promise((resolve) => {
+    if (video.readyState >= 2) return resolve(true);
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      video.removeEventListener("canplay", ok);
+      video.removeEventListener("loadeddata", ok);
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const ok = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    video.addEventListener("canplay", ok);
+    video.addEventListener("loadeddata", ok);
+  });
+}
+
 function renderVariantSelect(row, variants, best) {
   const select = row.refs.variant;
   if (!select) return;
@@ -1132,7 +1447,32 @@ function renderItems() {
 
   orderRows(el.items, list.map(itemKey));
   setHidden(el.itemsEmpty, list.length > 0);
+  // With no rows but a known player, the empty state explains what is actually
+  // happening instead of implying the page has no video.
+  renderEmptyState(list.length > 0);
   for (const row of itemRows.values()) row.li.hidden = false;
+}
+
+/** The list is empty: say *why* (no media at all, or a player whose address the
+ *  page has not exposed yet). Cheap — only touches the DOM when it changes. */
+function renderEmptyState(hasRows) {
+  const box = el.itemsEmpty;
+  if (!box || hasRows) return;
+  const pending = scanPending > 0;
+  const title = box.querySelector(".empty__title");
+  const body = box.querySelector(".empty__body");
+  if (title) {
+    if (!title.dataset.defaultText) title.dataset.defaultText = title.textContent;
+    setText(title, pending ? STR.itemsPendingTitle : title.dataset.defaultText);
+  }
+  if (body) {
+    if (!body.dataset.defaultHtml) body.dataset.defaultHtml = body.innerHTML;
+    if (pending) {
+      if (body.textContent !== STR.itemsPendingBody) body.textContent = STR.itemsPendingBody;
+    } else if (body.innerHTML !== body.dataset.defaultHtml) {
+      body.innerHTML = body.dataset.defaultHtml;
+    }
+  }
 }
 
 /**
@@ -1283,11 +1623,32 @@ function placePeek(row) {
   let top = peekClearTop(row, size, minTop, maxTop);
   if (top === null) top = box.top + box.height / 2 - size.height / 2;
   top = maxTop < minTop ? minTop : Math.min(Math.max(top, minTop), maxTop);
-  const left = view.left + Math.max(PEEK_WIN_INSET, (view.width - size.width) / 2);
+  // Size first, then read the tile's OWN rendered width back: it carries a 1px
+  // border on each side, so the layout box is 2px wider than the number we just
+  // wrote. Clamping against the written number left the window exactly those two
+  // pixels past the right edge, which the eye reads as a cropped preview.
   tile.style.width = `${size.width}px`;
   tile.style.height = `${size.height}px`;
+  // Centre across the panel, then clamp against the tile's REAL rect and the
+  // scroller's real rect. Deriving the clamp from the numbers alone was wrong:
+  // the tile carries a border and the scroller can be a couple of pixels
+  // narrower than the box the centring used, which left the window exactly those
+  // pixels past the right edge. Measuring both rects is the only honest test.
+  const scroller = document.querySelector(".views");
+  const srect = scroller ? scroller.getBoundingClientRect() : { left: view.left, right: view.left + view.width };
+  const winW = tile.offsetWidth || size.width;
+  let left = view.left + Math.max(PEEK_WIN_INSET, (view.width - winW) / 2);
   tile.style.left = `${Math.round(left)}px`;
   tile.style.top = `${Math.round(top)}px`;
+  const rect = tile.getBoundingClientRect();
+  let dx = 0;
+  if (rect.right > srect.right - PEEK_WIN_INSET) dx = srect.right - PEEK_WIN_INSET - rect.right;
+  else if (rect.left < srect.left + PEEK_WIN_INSET) dx = srect.left + PEEK_WIN_INSET - rect.left;
+  if (dx) tile.style.left = `${Math.round(left + dx)}px`;
+  let dy = 0;
+  if (rect.bottom > srect.bottom - PEEK_WIN_INSET) dy = srect.bottom - PEEK_WIN_INSET - rect.bottom;
+  else if (rect.top < srect.top + PEEK_WIN_INSET) dy = srect.top + PEEK_WIN_INSET - rect.top;
+  if (dy) tile.style.top = `${Math.round(top + dy)}px`;
 }
 
 /** Runs a mutation and animates the tile from where it was to where it landed
@@ -1330,11 +1691,25 @@ function openPeekBox(row) {
     tile.classList.add("is-live");
     placePeek(row);
   });
+  // Re-place once layout has settled: the first measurement can run against a
+  // container that is a frame away from its final width (a scrollbar appearing,
+  // a sibling reflowing), which leaves the window a couple of pixels past the
+  // edge. A frame later the width is real, and the clamp lands it exactly.
+  requestAnimationFrame(() => {
+    if (row.refs.peek === tile && tile.classList.contains("is-live")) placePeek(row);
+  });
 }
 
 function closePeekBox(row) {
   const tile = row && row.refs.peek;
   if (!tile) return;
+  // The scene strip belongs to this open window only; clear it so a reopened
+  // peek starts from the video again instead of a stale row of frames.
+  const strip = row.refs.strip;
+  if (strip) {
+    strip.classList.remove("is-shown");
+    strip.textContent = "";
+  }
   if (!tile.classList.contains("is-live")) {
     for (const prop of ["width", "height", "left", "top"]) tile.style.removeProperty(prop);
     return;
@@ -1398,22 +1773,13 @@ function peekInPresence(row, x, y) {
 }
 
 /**
- * True only when the open window would swallow a pointer that is on one of the
- * row's real controls — the rare clamped layout where the picture lands over
- * the strip. The window's rectangle has to contain the point *and* the point has
- * to be on an interactive control that is not the peek slot itself, so an
- * ordinary hover across the row never triggers this.
+ * True when the pointer is on a thing the user can act on. The peek's own slot
+ * is the one exception: the tile inside it carries `role="button"` because it
+ * opens the large preview, and hovering it is how the window is summoned.
  */
-function peekBlocksControl(row, node, x, y) {
-  const tile = row && row.refs.peek;
-  if (!tile || !tile.classList.contains("is-live")) return false;
-  if (typeof x !== "number" || typeof y !== "number") return false;
-  const control = node && node.closest && node.closest("button, select, a, input, textarea");
-  if (!control) return false;
-  const win = tile.getBoundingClientRect();
-  if (x < win.left || x > win.right || y < win.top || y > win.bottom) return false;
-  const rest = control.getBoundingClientRect();
-  return !(x < rest.left || x > rest.right || y < rest.top || y > rest.bottom);
+function overPeekControl(node) {
+  const control = node && node.closest && node.closest("button, select, a, input, textarea, [role='button']");
+  return !!control && !control.closest("[data-peek-slot]");
 }
 
 /** Pointer is on the row: wait out the intent delay, then open the window. */
@@ -1483,7 +1849,10 @@ function peekStop(reason) {
     peek.media = null;
   }
   for (const url of peek.urls) URL.revokeObjectURL(url);
-  peek.urls = [];
+  peek.urls.length = 0;
+  for (const built of peek.stripFrames) built.revoke();
+  peek.stripFrames.length = 0;
+  peek.stripToken = -1;
   const row = peek.row;
   peek.row = null;
   peek.remote = false;
@@ -1531,6 +1900,9 @@ async function peekStart(row, token) {
     peek.playing = true;
     if (row.refs.peek) row.refs.peek.classList.add("is-playing");
     if (row.refs.idle) setHidden(row.refs.idle, true);
+    // The first frame has moved, so grabbing scene frames will not fight the
+    // decoder: show the filmstrip of what the whole video contains.
+    peekFilmstrip(row, media, token);
   });
   // `play()` is asked for as soon as a source is attached, which is often before
   // a single byte has decoded: the browser may then hold the promise back, and a
@@ -1582,6 +1954,41 @@ async function peekStart(row, token) {
   if (!local) peekFallback(row, source, media, token);
 }
 
+/**
+ * Grab scene frames spread across the whole video and reveal them as a strip
+ * under the peek window. Guarded so it runs once per peek and never fights the
+ * playback it is sampling: the element is paused, scrubbed, painted and put
+ * back where it was, then the strip slides in.
+ *
+ * Only frames from a blob: source can be painted (a cross-origin video taints
+ * the canvas), which is exactly the source the localizer produced — so a peek
+ * that had to fall back to the site's own URL simply shows no strip instead of
+ * a row of broken boxes.
+ */
+async function peekFilmstrip(row, media, token) {
+  const strip = row.refs.strip;
+  if (!strip || peek.stripToken === token) return;
+  peek.stripToken = token;
+  const duration = media.duration;
+  const times = sceneTimes(duration, 5);
+  const built = await grabStrip(media, times).catch(() => null);
+  if (!built || token !== peek.token || peek.media !== media) {
+    if (built) built.revoke();
+    return;
+  }
+  if (!built.frames.length) return;
+  strip.textContent = "";
+  for (const frame of built.frames) {
+    const img = document.createElement("img");
+    img.className = "peek__scene";
+    img.src = frame.url;
+    img.alt = "";
+    strip.appendChild(img);
+  }
+  strip.classList.add("is-shown");
+  peek.stripFrames.push(built);
+}
+
 /** The local fetch did not produce something playable: use the remote URL. A
  *  second failure is final, because by then both doors have been tried. */
 function peekFallback(row, source, media, token) {
@@ -1597,7 +2004,7 @@ function peekFallback(row, source, media, token) {
     peek.hls = null;
   }
   for (const url of peek.urls) URL.revokeObjectURL(url);
-  peek.urls = [];
+  peek.urls.length = 0;
   try {
     media.pause();
     media.removeAttribute("src");
@@ -1616,6 +2023,7 @@ function peekFallback(row, source, media, token) {
 /** Everything the peek needs, fetched by the panel itself. Returns true when a
  *  source has been attached to the media element. */
 async function peekLoad(row, source, media, token) {
+  const ctx = { ctrl: peek.ctrl, urls: peek.urls, alive: () => token === peek.token };
   const item = row.item;
   // 1. A finished download is the best possible source: it plays offline, needs
   //    no session cookies, and is byte-identical to what the user will keep.
@@ -1643,7 +2051,7 @@ async function peekLoad(row, source, media, token) {
   if (source.kind === "hls") {
     // 2. A media playlist: the manifest and its first segments come through the
     //    panel, which is what makes a cookie- or referer-guarded stream play.
-    const local = await peekLocalHls(source.url, token);
+    const local = await lzLocalHls(ctx, source.url);
     if (token !== peek.token) return true;
     if (!local) return false;
     attachPeekHls(media, local, token, () => peekFallback(row, source, media, token));
@@ -1652,7 +2060,7 @@ async function peekLoad(row, source, media, token) {
 
   // 3. A direct file: take it whole if it is small enough, otherwise let the
   //    element stream it from its own URL rather than play a truncated copy.
-  const local = await peekLocalFile(source.url, token);
+  const local = await lzLocalFile(ctx, source.url);
   if (token !== peek.token) return true;
   if (!local) return false;
   if (local.playlist) {
@@ -1665,15 +2073,16 @@ async function peekLoad(row, source, media, token) {
 }
 
 /** Plain request first, credentials only when the host insists — the same rule
- *  the downloader follows, so the peek cannot leak anything the download does
- *  not already send. */
-async function peekFetch(url, options) {
+ *  the downloader follows, so a grab cannot leak anything the download does not
+ *  already send. `ctx` carries the AbortController and the live token of the
+ *  consumer (a peek, or the thumbnail queue). */
+async function lzFetch(ctx, url, options) {
   const opts = options || {};
   const init = {
     cache: "default",
     credentials: "omit",
     redirect: "follow",
-    signal: peek.ctrl ? peek.ctrl.signal : undefined,
+    signal: ctx.ctrl ? ctx.ctrl.signal : undefined,
   };
   if (opts.range) init.headers = { Range: opts.range };
   let res = await fetch(url, init);
@@ -1683,9 +2092,9 @@ async function peekFetch(url, options) {
   return res;
 }
 
-/** Pull a body into a blob, never exceeding `cap` bytes: a hover must not be
+/** Pull a body into a blob, never exceeding `cap` bytes: a grab must not be
  *  able to download a gigabyte in the background. */
-async function readCapped(res, cap, token) {
+async function lzReadCapped(ctx, res, cap) {
   const type = (res.headers.get("content-type") || "").split(";")[0].trim();
   const reader = res.body && res.body.getReader ? res.body.getReader() : null;
   if (!reader) {
@@ -1698,7 +2107,7 @@ async function readCapped(res, cap, token) {
     for (;;) {
       const step = await reader.read();
       if (step.done) break;
-      if (token !== peek.token) break;
+      if (!ctx.alive()) break;
       const value = step.value;
       if (!value || !value.byteLength) continue;
       const room = cap - total;
@@ -1728,7 +2137,7 @@ function hlsRange(raw, cursor) {
   return { header: `bytes=${start}-${start + length - 1}`, end: start + length - 1 };
 }
 
-async function peekBlobLooksTs(blob) {
+async function lzBlobLooksTs(blob) {
   if (!blob || blob.size < 377) return false;
   try {
     const head = new Uint8Array(await blob.slice(0, 377).arrayBuffer());
@@ -1738,9 +2147,9 @@ async function peekBlobLooksTs(blob) {
   }
 }
 
-async function peekText(url, token) {
-  const res = await peekFetch(url).catch(() => null);
-  if (!res || !res.ok || token !== peek.token) return "";
+async function lzText(ctx, url) {
+  const res = await lzFetch(ctx, url).catch(() => null);
+  if (!res || !res.ok || !ctx.alive()) return "";
   try {
     return await res.text();
   } catch (e) {
@@ -1749,25 +2158,26 @@ async function peekText(url, token) {
 }
 
 /** One segment (or init segment) as a blob URL, registered for revocation. */
-async function peekSegmentUrl(url, range, token) {
-  const res = await peekFetch(url, { range }).catch(() => null);
-  if (!res || token !== peek.token) return "";
+async function lzSegmentUrl(ctx, url, range) {
+  const res = await lzFetch(ctx, url, { range }).catch(() => null);
+  if (!res || !ctx.alive()) return "";
   if (!res.ok && res.status !== 206) return "";
-  const blob = await readCapped(res, PEEK_MAX_BYTES, token);
-  if (token !== peek.token || !blob.size) return "";
+  const blob = await lzReadCapped(ctx, res, PEEK_MAX_BYTES);
+  if (!ctx.alive() || !blob.size) return "";
   const objectUrl = URL.createObjectURL(blob);
-  peek.urls.push(objectUrl);
+  ctx.urls.push(objectUrl);
   return objectUrl;
 }
 
 /** Manifest plus the first seconds of a remote media playlist, as a local VOD
- *  playlist. Returns "" when the stream cannot be peeked this way (encrypted,
- *  no hls.js, no segments) so the caller can fall back to the remote URL. */
-async function peekLocalHls(url, token, depth) {
+ *  playlist. Returns "" when the stream cannot be localized this way
+ *  (encrypted, no hls.js, no segments) so the caller can fall back to the
+ *  remote URL. */
+async function lzLocalHls(ctx, url, depth) {
   if ((depth || 0) > 2) return "";
   if (!window.Hls || (window.Hls.isSupported && !window.Hls.isSupported())) return "";
-  const text = await peekText(url, token);
-  if (token !== peek.token || !text) return "";
+  const text = await lzText(ctx, url);
+  if (!ctx.alive() || !text) return "";
   let playlist = null;
   try {
     playlist = parsePlaylist(text, url);
@@ -1784,16 +2194,14 @@ async function peekLocalHls(url, token, depth) {
     for (const variant of variants) {
       if (num(variant.bandwidth) > num(best.bandwidth)) best = variant;
     }
-    return peekLocalHls(best.uri, token, (depth || 0) + 1);
+    return lzLocalHls(ctx, best.uri, (depth || 0) + 1);
   }
 
   // Encrypted segments need the key dance; the remote path still handles them.
   if (playlist.keys && playlist.keys.length) return "";
   const segments = (playlist.segments || []).filter((segment) => segment && segment.uri);
   if (!segments.length) return "";
-  const wanted = playlist.isLive
-    ? segments.slice(-PEEK_SEGMENTS)
-    : segments.slice(0, PEEK_SEGMENTS);
+  const wanted = playlist.isLive ? segments.slice(-PEEK_SEGMENTS) : segments.slice(0, PEEK_SEGMENTS);
 
   const body = [
     "#EXTM3U",
@@ -1803,8 +2211,8 @@ async function peekLocalHls(url, token, depth) {
   ];
   const init = segments.find((segment) => segment.map);
   if (init) {
-    const initUrl = await peekSegmentUrl(init.map, "", token);
-    if (token !== peek.token) return "";
+    const initUrl = await lzSegmentUrl(ctx, init.map, "");
+    if (!ctx.alive()) return "";
     if (!initUrl) return "";
     body.push(`#EXT-X-MAP:URI="${initUrl}"`);
   }
@@ -1817,44 +2225,42 @@ async function peekLocalHls(url, token, depth) {
       range = parsed.header;
       cursor = parsed.end + 1;
     }
-    const segmentUrl = await peekSegmentUrl(segment.uri, range, token);
-    if (token !== peek.token) return "";
+    const segmentUrl = await lzSegmentUrl(ctx, segment.uri, range);
+    if (!ctx.alive()) return "";
     if (!segmentUrl) return "";
     body.push(`#EXTINF:${(num(segment.duration) || 1).toFixed(3)},`);
     body.push(segmentUrl);
   }
   body.push("#EXT-X-ENDLIST", "");
-  const blobUrl = URL.createObjectURL(
-    new Blob([body.join("\n")], { type: "application/vnd.apple.mpegurl" })
-  );
-  peek.urls.push(blobUrl);
+  const blobUrl = URL.createObjectURL(new Blob([body.join("\n")], { type: "application/vnd.apple.mpegurl" }));
+  ctx.urls.push(blobUrl);
   return blobUrl;
 }
 
 /** A direct media file, fetched whole when it is small enough to be worth it.
  *  Returns null to mean "stream it from its own URL instead". */
-async function peekLocalFile(url, token) {
-  const res = await peekFetch(url).catch(() => null);
-  if (!res || token !== peek.token || !res.ok) return null;
+async function lzLocalFile(ctx, url) {
+  const res = await lzFetch(ctx, url).catch(() => null);
+  if (!res || !ctx.alive() || !res.ok) return null;
   const type = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
   if (type && !/^(video|audio|application)\//.test(type)) return null;
   const size = num(res.headers.get("content-length"));
   // A truncated file is worse than no file: anything bigger than the cap plays
   // from its own URL, where the element can range-request what it needs.
   if (size && size > PEEK_MAX_BYTES) return null;
-  let blob = await readCapped(res, PEEK_MAX_BYTES, token);
-  if (token !== peek.token || !blob.size) return null;
-  if (await peekBlobLooksTs(blob)) {
-    if (token !== peek.token) return null;
+  let blob = await lzReadCapped(ctx, res, PEEK_MAX_BYTES);
+  if (!ctx.alive() || !blob.size) return null;
+  if (await lzBlobLooksTs(blob)) {
+    if (!ctx.alive()) return null;
     // Keep whole 188-byte packets: a torn packet at the end upsets the demuxer.
     const aligned = blob.size - (blob.size % 188);
     if (aligned > 0 && aligned < blob.size) blob = blob.slice(0, aligned);
     const playlist = tsPlaylist(blob, Math.max(2, Math.round(aligned / 128000)));
-    peek.urls.push(playlist.segment, playlist.playlist);
+    ctx.urls.push(playlist.segment, playlist.playlist);
     return { playlist: playlist.playlist };
   }
   const objectUrl = URL.createObjectURL(blob);
-  peek.urls.push(objectUrl);
+  ctx.urls.push(objectUrl);
   return { url: objectUrl };
 }
 
@@ -2764,13 +3170,21 @@ async function saveSettings() {
 // ---------------------------------------------------------------------------
 
 function normalizeItems(reply) {
-  if (!reply || !Array.isArray(reply.items)) return [];
-  return reply.items.filter(visibleItem);
+  if (!reply || !Array.isArray(reply.items)) {
+    scanPending = 0;
+    return [];
+  }
+  const rows = reply.items.filter(visibleItem);
+  // Detected but not yet row-worthy: a blob player still waiting for the page
+  // to fetch the stream behind it. Counted for the summary only.
+  scanPending = reply.items.filter((i) => i && i.placeholder).length;
+  return rows;
 }
 
 async function loadScan() {
   if (tabId < 0) {
     scanItems = [];
+    scanPending = 0;
     return;
   }
   const reply = await send({ type: "GET_SCAN", tabId });
@@ -2860,6 +3274,7 @@ function resetForTab() {
   peekStop();
   closePreview();
   scanItems = [];
+  scanPending = 0;
   setScanBusy(true);
   dropSkeletons();
   paintSkeletons();
@@ -3095,6 +3510,7 @@ function onRuntimeMessage(msg) {
       if (msg.tabId != null && msg.tabId !== tabId) return false;
       if (Array.isArray(msg.items)) {
         scanItems = msg.items.filter(visibleItem);
+        scanPending = msg.items.filter((i) => i && i.placeholder).length;
         renderSummary();
         paintItemsSoon();
         setScanBusy(false);
@@ -3153,11 +3569,20 @@ function applyProgress(msg) {
 }
 
 function onStorageChanged(changes, area) {
-  if (area === chrome.storage.session) {
+  // `area` is the AREA NAME as a string ("session" / "local"), not the
+  // `chrome.storage.session` object. Comparing it to that object was always
+  // false, so this whole handler was dead code: the scan channel the service
+  // worker writes to (`scan:<tabId>` in session storage) never reached the panel
+  // live. Every detection the content script made while the panel was open was
+  // invisible until a reload or a manual rescan — the "detection rate is broken"
+  // symptom. The SW deliberately does NOT also broadcast on every write (that
+  // double-rendered), so this one comparison is the whole live path.
+  if (area === "session") {
     const key = `scan:${tabId}`;
     if (changes[key]) {
       const value = changes[key].newValue;
       scanItems = value && Array.isArray(value.items) ? value.items.filter(visibleItem) : [];
+      scanPending = value && Array.isArray(value.items) ? value.items.filter((i) => i && i.placeholder).length : 0;
       renderSummary();
       paintItemsSoon();
       setScanBusy(false);
@@ -3235,6 +3660,12 @@ window.__vgPanel = {
     playing: peek.playing,
     remote: peek.remote,
     urls: peek.urls.length,
+  }),
+  thumbDebug: () => ({
+    cached: thumbCache.size,
+    queued: thumbQueue.length,
+    observer: !!thumbObserver,
+    painted: document.querySelectorAll("#items .item__thumb.has-thumb").length,
   }),
 };
 

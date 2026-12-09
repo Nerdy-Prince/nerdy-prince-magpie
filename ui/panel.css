@@ -136,6 +136,18 @@ body.is-scanning .scan-pip {
   animation-duration: 1s;
 }
 
+/* "Detected, waiting for an address": a page whose players only expose blob:
+   sources. The pip breathes softly rather than spinning like a scan, because
+   nothing is being fetched — the page simply has not revealed the URL yet. */
+.scan-summary.is-waiting {
+  color: var(--text-muted);
+}
+
+.scan-summary.is-waiting .scan-pip {
+  background: var(--accent-2);
+  animation-duration: 2.4s;
+}
+
 /* Loading skeleton: a row-shaped shimmer while a scan runs. */
 .item[data-skel] {
   opacity: 0.5;
@@ -626,6 +638,52 @@ body.is-scanning .scan-pip {
   opacity: 0.14;
 }
 
+/* The still frame that shows what a video IS before it is hovered. It sits
+   under the kind/proto badges (which stay readable over it) and fades in once
+   the real frame has decoded. */
+.item__thumb-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+  opacity: 0;
+  animation: thumb-in var(--dur-base) var(--ease-out) forwards;
+}
+
+/* The working video, mounted in the thumb while the frame is decoded. It must
+   be genuinely rendered (Chrome will not decode a hidden video) and must not
+   intercept any pointer. */
+/* A working video for frame grabs. It must be genuinely rendered for Chrome to
+   decode it; it is parked out of the way rather than hidden. */
+.capture-video {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 64px;
+  height: 36px;
+  opacity: 0.01;
+  pointer-events: none;
+  z-index: -1;
+}
+.item__thumb.has-thumb::after {
+  opacity: 0.34;
+  z-index: 1;
+}
+
+.item__thumb.has-thumb .item__kind,
+.item__thumb.has-thumb .item__res,
+.item__thumb.has-thumb .item__proto {
+  z-index: 2;
+}
+
+@keyframes thumb-in {
+  to {
+    opacity: 1;
+  }
+}
+
 .item__kind {
   position: relative;
   z-index: 1;
@@ -709,6 +767,12 @@ body.is-scanning .scan-pip {
 .peek-slot {
   position: relative;
   flex: none;
+  /* The slot keeps the chip's size even while the tile inside it is the open
+     window. The tile is `position: fixed` when live, so it contributes no
+     layout box — without this the slot collapses to 0x0, the action strip
+     reflows, and the whole row visibly jumps the moment a preview opens. */
+  width: 40px;
+  height: 40px;
 }
 
 .peek {
@@ -780,6 +844,44 @@ body.is-scanning .scan-pip {
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
   display: block;
   cursor: default;
+}
+
+/* The scene filmstrip: a row of frames sampled across the whole video, so the
+   hover shows what the file contains — start, middle and end — not just the
+   few seconds the loop happens to play. It slides in under the picture once
+   the frames are ready. */
+.peek__strip {
+  display: none;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-deep);
+  border-top: var(--border-w) solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.peek.is-live .peek__strip.is-shown {
+  display: grid;
+  animation: strip-in var(--dur-base) var(--ease-out);
+}
+
+.peek__scene {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  background: #000;
+}
+
+@keyframes strip-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .peek video,
