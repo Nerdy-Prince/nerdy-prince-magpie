@@ -524,6 +524,101 @@ async function finalize(job, outName, ext, bytesWritten, signal) {
 }
 
 // ---------------------------------------------------------------------------
+// Live capture sink (the on-page "Stream" button)
+//
+// A page whose video only exists as an MSE/`blob:` stream (YouTube is the case
+// this exists for) has no fetchable URL for the engine to download. The one
+// honest way to save it is to record the element that is already playing, so the
+// content script runs a `MediaRecorder`, ships base64 chunks here, and this
+// document — the only writer — appends them to OPFS exactly like a live HLS
+// recording. Finalizing reuses the ordinary save path, so the finished recording
+// lands in the library and downloads like any other job.
+// ---------------------------------------------------------------------------
+
+const captures = new Map(); // jobId -> { handle, name, bytes }
+
+function b64ToBytes(b64) {
+  const binary = atob(String(b64 || ""));
+  const len = binary.length;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+async function captureStart(job) {
+  const name = `${job.id}.bin`;
+  await store.remove(name).catch(() => {});
+  const handle = await store.open(name);
+  captures.set(job.id, { handle, name, bytes: 0 });
+  // Register with the active map so the service worker's reconciler sees this
+  // recording as running and never parks it as `interrupted` mid-capture. It is
+  // driven by the page, not by a runJob promise, so the controller is inert.
+  active.set(job.id, { controller: new AbortController(), promise: null });
+  // queued -> resolving -> downloading, exactly like a normal job, so the state
+  // machine's legality check is never asked to accept a jump.
+  progress(job.id, { state: STATE.RESOLVING });
+  progress(job.id, { state: STATE.DOWNLOADING, live: true, kind: "capture", segmentsTotal: 0, segmentsDone: 0, bytes: 0 });
+  return { ok: true };
+}
+
+async function captureChunk({ jobId, data }) {
+  const entry = captures.get(jobId);
+  if (!entry) return { ok: false, error: "no such capture" };
+  const bytes = b64ToBytes(data);
+  if (!bytes.length) return { ok: true };
+  await entry.handle.append(bytes);
+  entry.bytes += bytes.length;
+  progress(jobId, { bytes: entry.bytes, live: true });
+  return { ok: true };
+}
+
+async function captureAbort({ jobId }) {
+  const entry = captures.get(jobId);
+  active.delete(jobId);
+  if (!entry) return { ok: true };
+  captures.delete(jobId);
+  await entry.handle.close().catch(() => {});
+  await store.remove(entry.name).catch(() => {});
+  return { ok: true };
+}
+
+async function captureClose(job) {
+  const entry = captures.get(job.id);
+  active.delete(job.id);
+  if (!entry) return { ok: false, error: "no such capture" };
+  captures.delete(job.id);
+  await entry.handle.close().catch(() => {});
+  if (!entry.bytes) {
+    await store.remove(entry.name).catch(() => {});
+    return { ok: false, error: "nothing was recorded" };
+  }
+
+  progress(job.id, { state: STATE.FINALIZING, bytes: entry.bytes });
+  const h = await store.open(entry.name);
+  let file;
+  try {
+    file = await h.getFile();
+  } finally {
+    await h.close().catch(() => {});
+  }
+  const format = job.format === "mp4" ? "mp4" : "webm";
+  const mime = mimeForExt(format);
+  const blob = file.slice(0, file.size, mime);
+  const blobUrl = URL.createObjectURL(blob);
+  const filename = makeFilename(job.title, format);
+
+  emit("JOB_READY_TO_SAVE", {
+    jobId: job.id,
+    blobUrl,
+    filename,
+    bytes: entry.bytes,
+    format,
+    mime,
+  });
+  return { ok: true, format, bytes: entry.bytes };
+}
+
+// ---------------------------------------------------------------------------
 // Messaging
 // ---------------------------------------------------------------------------
 
@@ -571,6 +666,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     case "OFFSCREEN_LIST_FILES": {
       store.list().then((files) => sendResponse({ ok: true, files }), (e) => sendResponse({ ok: false, error: String(e) }));
+      return true;
+    }
+    case "OFFSCREEN_CAPTURE_START": {
+      captureStart(msg.job).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+      return true;
+    }
+    case "OFFSCREEN_CAPTURE_CHUNK": {
+      captureChunk(msg).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+      return true;
+    }
+    case "OFFSCREEN_CAPTURE_ABORT": {
+      captureAbort(msg).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+      return true;
+    }
+    case "OFFSCREEN_CAPTURE_CLOSE": {
+      captureClose(msg.job).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
       return true;
     }
     default:

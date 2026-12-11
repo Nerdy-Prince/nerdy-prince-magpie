@@ -17,10 +17,12 @@ stream on a page — and brings them home **verified**. It is a Manifest V3 Chro
 extension with a live preview, resumable downloads, live HLS recording, and a pure-Rust-free,
 honest output path: nothing is re-encoded, everything is checked before it is saved.
 
-> v1.x was an MSE/popup recorder, fully replaced by the 2.0 rewrite. **3.2.0** lists a video
-> only once it is actually usable (a Twitter-shaped MSE feed is the case it was fixed for), and
-> **3.1.0** renamed the project to Magpie and rebuilt the interface (see
-> [What changed in 3.0](#what-changed-in-30)).
+> v1.x was an MSE/popup recorder, fully replaced by the 2.0 rewrite. **3.4.0** adds
+> on-page one-click **Download** and **Record** buttons (the latter captures a
+> protected MSE player such as YouTube's, which has no fetchable URL), lists a
+> video only once its preview exists, and makes hover previews fast. **3.2.0**
+> lists a video only once it is actually usable, and **3.1.0** renamed the project
+> to Magpie and rebuilt the interface (see [What changed in 3.0](#what-changed-in-30)).
 
 ---
 
@@ -41,7 +43,13 @@ honest output path: nothing is re-encoded, everything is checked before it is sa
   closed — the file itself is the authority on what is already written.
 - **Previews**: a muted hover tile beside each row, and a full screening room with transport,
   timecode, segment rail, speed, PiP and fullscreen. A **Nerdy Prince** watermark rides the
-  preview.
+  preview. Hover previews are stitched from a few evenly spaced scenes (start, middle, end),
+  so they are fast and show the whole video; clicking one plays the video through. A video is
+  listed only once its preview picture exists.
+- **On-page one-click buttons:** a small, self-effacing Download and Record cluster floats at
+  every video's bottom-right corner (Shadow-DOM isolated) and can be faded away on one click.
+  **Record** captures the element that is playing, so a protected `blob:`/MSE player — a YouTube
+  video is the canonical case — can still be saved.
 
 ### Install (unpacked)
 
@@ -150,6 +158,10 @@ site's rules is the user's responsibility.
   ملاک است که چه چیزی نوشته شده.
 - **پیش‌نمایش:** کاشی بی‌صدا روی هاور و یک اتاق نمایش کامل با ترابری، تایم‌کد، نوار قطعه،
   سرعت، PiP و تمام‌صفحه. واترمارک **Nerdy Prince** روی پیش‌نمایش می‌آید.
+- **دکمه‌های یک‌کلیکی روی صفحه:** یک خوشهٔ کوچک و مینیمال دانلود و ضبط در گوشهٔ
+  پایین-راست هر ویدیو (جداشده در Shadow DOM) که با یک کلیک محو می‌شود. دکمهٔ **ضبط**
+  خودِ عنصر در حال پخش را ضبط می‌کند، پس از پس پخش‌کنندهٔ محافظت‌شده (MSE/`blob:`،
+  مثل یوتیوب) هم برمی‌آید.
 
 ### نصب (Unpacked)
 

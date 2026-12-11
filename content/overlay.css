@@ -1,0 +1,6 @@
+/* The on-page one-click controls live entirely inside their own Shadow DOM (see
+   content/overlay.js); every style they need is injected there. This file exists
+   only so the manifest declares a page-side stylesheet, which is what lets the
+   browser quarantine the overlay from the page's stylesheet cascade and from
+   Magpie's own panel styles. Keep it empty of selectors that expect to reach the
+   host page — nothing here is meant to leak. */

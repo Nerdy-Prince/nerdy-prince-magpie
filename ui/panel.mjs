@@ -31,7 +31,7 @@
 import { createPlayer } from "./player.mjs";
 import { parsePlaylist } from "../core/hls.mjs";
 import { KIND, classify, extOf, isAudioOnlyExt } from "../core/classify.mjs";
-import { grabStrip, sceneTimes, grabFrame } from "./frames.mjs";
+import { grabFrame, sceneTimes } from "./frames.mjs";
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -52,13 +52,30 @@ const PEEK_GRACE_MS = 180;
  *  direct file larger than this plays from its own URL instead of a truncated
  *  copy; segments are small enough that the cap only ever bites on a monster. */
 const PEEK_MAX_BYTES = 8 * 1024 * 1024;
-/** Media-playlist segments kept for a peek: enough to feel like video. */
+/** A direct file is previewed from its HEAD only — a few seconds' worth, fetched
+ *  with one Range request — so a hover never pulls a gigabyte across the wire.
+ *  The element plays that small head; the site's own URL is the fallback when
+ *  the head cannot decode on its own (an MP4 with its `moov` at the end). */
+const PEEK_HEAD_BYTES = 3 * 1024 * 1024;
+/** Media-playlist segments kept as a straight head when a montage is not wanted
+ *  (the row thumbnail, or a live window): enough to feel like video. */
 const PEEK_SEGMENTS = 2;
+/** How many short, evenly spaced scenes the hover preview stitches into its
+ *  montage — "what does this video contain?" instead of "how does it start?".
+ *  Each scene is one segment, so the whole montage is a handful of small
+ *  requests rather than the whole file. */
+const MONTAGE_SCENES = 4;
+/** A row is withheld until its preview image exists. This is the backstop that
+ *  reveals it anyway if no frame could be produced, so a downloadable video is
+ *  never hidden forever. */
+const PREVIEW_GATE_MS = 12000;
 /** The open peek window is measured into the panel, never hung off the actions
  *  strip: at 360px wide a strip-anchored window hung more than half of itself
- *  outside the scroller, so the user saw a sliver. These bound the measurement. */
-const PEEK_WIN_MAX_W = 320;
-const PEEK_WIN_MIN_W = 228;
+ *  outside the scroller, so the user saw a sliver. These bound the measurement.
+ *  It is a small, self-contained card — a touch larger than the row's own
+ *  picture, not a full-bleed pane. */
+const PEEK_WIN_MAX_W = 236;
+const PEEK_WIN_MIN_W = 188;
 /** Breathing room between the window and the edge of the scroller. */
 const PEEK_WIN_INSET = 10;
 /** Breathing room between the window and the action strip of its own row. The
@@ -89,6 +106,8 @@ const STR = {
   found: (n) => `${FA_DIGITS.format(n)} منبع در این صفحه`,
   /** Detected, but the page has not revealed a fetchable address yet. */
   scanPending: (n) => `${FA_DIGITS.format(n)} پخش‌کننده پیدا شد · در انتظار نشانی`,
+  /** Detected with an address, but its preview picture is still being fetched. */
+  scanPreparing: (n) => `${FA_DIGITS.format(n)} ویدیو پیدا شد · در حال آماده‌سازی پیش‌نمایش`,
 
   /** The empty list, said honestly: a blob player is present but has no address. */
   itemsPendingTitle: "ویدیو هست، نشانی هنوز نه",
@@ -241,6 +260,10 @@ let scanItems = [];
  *  so the panel can say "detected, waiting" instead of pretending the page is
  *  empty — and never drawn as rows. */
 let scanPending = 0;
+/** How many listable sources are withheld because their preview picture is still
+ *  being fetched. Counted separately so the summary can say "preparing" rather
+ *  than "waiting for an address". */
+let scanPreparing = 0;
 let jobs = [];
 let settings = { subfolder: "Magpie", concurrency: 4, liveMaxSec: 0 };
 
@@ -279,6 +302,9 @@ const peek = {
   token: 0,
   /** True once the peek has fallen back to the remote URL, so it cannot loop. */
   remote: false,
+  /** True when the window is playing the WHOLE video (after a click) rather than
+   *  the short multi-scene montage. */
+  full: false,
   /** True once a frame has actually started. */
   playing: false,
   ctrl: null,
@@ -521,11 +547,15 @@ function setScanLabel(text) {
 }
 
 function renderSummary() {
-  const count = scanItems.filter(visibleItem).length;
+  const count = scanItems.filter(visibleItem).filter(visibleReady).length;
   let label;
   if (tabId < 0) label = STR.scanNoTab;
   else if (scanBusy) label = STR.scanBusy;
   else if (count > 0) label = STR.found(count);
+  // Gated sources are detected and listable, but their picture is still on the
+  // wire: say "preparing" so a full-looking page that has not drawn its rows yet
+  // is understood, not mistaken for empty.
+  else if (scanPreparing > 0) label = STR.scanPreparing(scanPreparing);
   // A page whose players only expose `blob:` sources has real videos that are
   // not rows yet. Saying "nothing found" there was simply false: the panel saw
   // them and is waiting for the flow behind them to be visible. The count stays
@@ -537,8 +567,8 @@ function renderSummary() {
   const pip = el.scanSummary ? el.scanSummary.querySelector(".scan-pip") : null;
   // The pip is a "we are watching this page" lamp: it only earns its place
   // when there is something to watch or work in flight.
-  setHidden(pip, !(scanBusy || count > 0 || scanPending > 0 || tabId >= 0));
-  el.scanSummary && el.scanSummary.classList.toggle("is-waiting", !count && scanPending > 0);
+  setHidden(pip, !(scanBusy || count > 0 || scanPending > 0 || scanPreparing > 0 || tabId >= 0));
+  el.scanSummary && el.scanSummary.classList.toggle("is-waiting", !count && (scanPending > 0 || scanPreparing > 0));
 
   setText(el.tabNote, tabId >= 0 && count > 0 ? String(count) : "");
   setTitle(el.tabNote, tabTitle || "");
@@ -625,7 +655,7 @@ function createItemRow(key) {
       peek: li.querySelector("[data-peek]"),
       peekSlot,
       idle: li.querySelector(".peek__idle"),
-      strip: li.querySelector("[data-peek-strip]"),
+      poster: li.querySelector("[data-peek-poster]"),
       previewBtn: li.querySelector(".preview-btn"),
       downloadBtn,
       liveBtn: li.querySelector(".live-btn"),
@@ -654,26 +684,6 @@ function createItemRow(key) {
 function bindListEvents() {
   const itemsList = el.items;
   if (!itemsList) return;
-
-  // Thumbnails are grabbed only for rows the user can actually see, one at a
-  // time. Without this every detection on a long page would fire its own fetch
-  // the moment it arrived — a lot of traffic for frames nobody looked at.
-  if (!thumbObserver && "IntersectionObserver" in window) {
-    thumbObserver = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const node = entry.target;
-          const row = node && node.dataset ? itemRows.get(node.dataset.key) : null;
-          if (row) {
-            thumbObserver.unobserve(node);
-            onThumbVisible(row);
-          }
-        }
-      },
-      { root: document.querySelector(".views") || null, rootMargin: "120px" }
-    );
-  }
 
   const rowOf = (event) => {
     const node = event.target && event.target.closest ? event.target.closest(".item") : null;
@@ -747,7 +757,15 @@ function bindListEvents() {
     const r = rowOf(event);
     if (!r) return;
     if (peekTileOf(event)) {
-      openPreviewFor(r);
+      // A click on the living tile does not leave the list: it tells the SAME
+      // little window to stop showing the short montage and play the whole
+      // video, continuously, right where the eye already is.
+      if (peek.row === r && !peek.full) {
+        peek.full = true;
+        peekRestart();
+      } else {
+        openPreviewFor(r);
+      }
       return;
     }
     onItemAction(r, event);
@@ -807,7 +825,8 @@ function updateItemRow(row, item) {
   renderItemActions(row);
   paintPeekTile(row);
   queueVariants(row);
-  queueThumb(row);
+  queueThumb(item);
+  paintPeekTile(row);
 }
 
 function isHiddenKind(kind) {
@@ -1140,14 +1159,119 @@ function applyVariants(row, res) {
  *   * the grab goes through the same same-origin localizer the peek uses, so it
  *     can never taint a canvas or pull more than PEEK_MAX_BYTES.
  */
-const thumbCache = new Map(); // item.url -> blob URL (kept until the panel closes)
-const THUMB_CACHE_MAX = 40;
-const thumbQueue = [];
-let thumbPump = 0;
-let thumbObserver = null;
+/**
+ * Per-item preview state, keyed by `itemKey(item)`.
+ *
+ * `poster` is a frame URL the row thumbnail shows, and — for a real grabbed
+ * frame — also what the secondary (hover) window opens with before it starts
+ * playing, so opening it is never a black box. `ready` mirrors `revealedKeys`.
+ */
+const previewCache = new Map(); // key -> { poster, ready }
+const PREVIEW_CACHE_MAX = 60;
 
-function thumbToken(row) {
-  return `${row.key}:${row.item ? row.item.url : ""}`;
+// ---------------------------------------------------------------------------
+// The preview gate
+//
+// The user's rule: a source becomes a ROW only once its preview image exists.
+// Detection still happens in the background — the item is found, classified and
+// downloadable — but a row is withheld until its preview picture is ready, so
+// every row that appears has both a preview picture and a working hover
+// preview. The frame grab runs off a small queue fed by the SCAN (prepQueue),
+// not by the visible rows, because a hidden row has no DOM to observe: the
+// picture is fetched first and only then does the row appear.
+//
+// Reasons that cannot produce a frame (a dead URL, DRM, audio-only) are never
+// gated: there is nothing to wait for, and hiding a row that can never show a
+// frame would hide a video forever.
+// ---------------------------------------------------------------------------
+
+/** Keys whose picture is ready (or was given up on). */
+const revealedKeys = new Set();
+/** Per-key backstop timers: reveal a row anyway if no frame ever arrives. */
+const previewGateTimers = new Map();
+
+/** Does this item need a preview picture before it may be listed? */
+function needsPreviewGate(item) {
+  if (!item) return false;
+  const kind = kindOf(item);
+  // Live, DRM, dead and audio-only rows either cannot be framed or are not
+  // offered as video; withholding them would just hide them permanently.
+  if (kind === "drm" || kind === "hidden" || kind === "audio" || kind === "dash") return false;
+  if (item.status === "gone") return false;
+  return true;
+}
+
+/** May this item be drawn as a row right now? */
+function visibleReady(item) {
+  if (!needsPreviewGate(item)) return true;
+  return revealedKeys.has(itemKey(item));
+}
+
+/** The stored preview state for an item key (never null). */
+function previewEntry(key) {
+  let entry = previewCache.get(key);
+  if (!entry) {
+    entry = { poster: "", ready: false };
+    previewCache.set(key, entry);
+    if (previewCache.size > PREVIEW_CACHE_MAX) {
+      const oldest = previewCache.keys().next().value;
+      if (oldest && !revealedKeys.has(oldest)) previewCache.delete(oldest);
+    }
+  }
+  return entry;
+}
+
+/** Remember the picture for an item (a page poster, or a grabbed frame). */
+function setPreviewPoster(item, url) {
+  if (!item || !url) return;
+  const entry = previewEntry(itemKey(item));
+  // A grabbed frame is the row thumbnail; a page poster is free and reused. A
+  // real frame (blob:) is preferred and never overwritten by a remote poster.
+  if (entry.poster && entry.poster.startsWith("blob:") && !String(url).startsWith("blob:")) return;
+  entry.poster = url;
+  const row = itemRows.get(itemKey(item));
+  if (row && row.item === item) paintThumb(row, url);
+}
+
+/** The preview picture for an item key, or "" if none is known. */
+function previewPosterOf(key) {
+  const entry = previewCache.get(key);
+  return entry ? entry.poster : "";
+}
+
+/**
+ * The preview for this item is ready (or gave up): let its row appear. Accepts a
+ * row or a bare item, so the gate can be released from the grab queue even
+ * before any row exists.
+ */
+function previewReady(rowOrItem) {
+  const item = rowOrItem && rowOrItem.item ? rowOrItem.item : rowOrItem;
+  if (!item) return;
+  const key = itemKey(item);
+  const timer = previewGateTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    previewGateTimers.delete(key);
+  }
+  const entry = previewEntry(key);
+  entry.ready = true;
+  if (revealedKeys.has(key)) return;
+  revealedKeys.add(key);
+  paintItemsSoon();
+}
+
+/** Arm the backstop so an item whose frame never arrives is eventually shown. */
+function armPreviewGate(item) {
+  if (!item || !needsPreviewGate(item)) return;
+  const key = itemKey(item);
+  if (revealedKeys.has(key) || previewGateTimers.has(key)) return;
+  previewGateTimers.set(
+    key,
+    setTimeout(() => {
+      previewGateTimers.delete(key);
+      if (!revealedKeys.has(key)) previewReady(item);
+    }, PREVIEW_GATE_MS)
+  );
 }
 
 /** Apply a poster/thumbnail image to a row's thumb box, if it has one. */
@@ -1165,48 +1289,80 @@ function paintThumb(row, url) {
   box.classList.add("has-thumb");
 }
 
-function queueThumb(row) {
-  const item = row.item;
+function queueThumb(item) {
   if (!item || !item.url) return;
+  const key = itemKey(item);
+  const entry = previewEntry(key);
   // A page poster is free and already correct.
+  if (item.poster && !entry.poster) setPreviewPoster(item, item.poster);
+  if (entry.ready || revealedKeys.has(key)) {
+    entry.ready = true;
+    return;
+  }
+  if (prepStates.has(key)) return; // already queued or grabbing
+  const kind = kindOf(item);
+  // Nothing to wait for: a row that can never show a frame is never gated.
+  if (!needsPreviewGate(item)) {
+    previewReady(item);
+    return;
+  }
+  // The page already gave us a picture; the row may appear immediately.
   if (item.poster) {
-    paintThumb(row, item.poster);
+    previewReady(item);
     return;
   }
-  if (thumbCache.has(item.url)) {
-    paintThumb(row, thumbCache.get(item.url));
-    return;
-  }
-  if (row.thumbQueued || !thumbObserver) return;
-  if (kindOf(item) === "drm" || kindOf(item) === "hidden" || item.status === "gone") return;
-  row.thumbQueued = true;
-  thumbObserver.observe(row.li);
+  // Arm the backstop: if no frame ever arrives the row still appears.
+  armPreviewGate(item);
+  prepStates.set(key, "queued");
+  prepQueue.push(item);
+  pumpPrep();
 }
 
-/** Called by the observer when a row first becomes visible. */
-function onThumbVisible(row) {
-  if (!row.thumbQueued || row.thumbWanted) return;
-  row.thumbWanted = true;
-  thumbQueue.push(row);
-  pumpThumbs();
-}
+/**
+ * The preview grab queue. One frame at a time (a metered connection), fed by
+ * every listable item, because a gated row has no DOM to observe: the picture
+ * is fetched first and only then does the row appear.
+ */
+const prepQueue = [];
+const prepStates = new Map(); // key -> "queued" | "grabbing" | "done"
+let prepPump = 0;
+let prepActive = 0;
+const PREP_CONCURRENCY = 1;
 
-function pumpThumbs() {
-  if (thumbPump || !thumbQueue.length) return;
-  thumbPump = setTimeout(async () => {
-    thumbPump = 0;
-    const row = thumbQueue.shift();
-    if (row && row.li.isConnected && row.item && !thumbCache.has(row.item.url)) {
-      await grabThumb(row);
+function pumpPrep() {
+  if (prepPump || prepActive >= PREP_CONCURRENCY || !prepQueue.length) return;
+  prepPump = setTimeout(async () => {
+    prepPump = 0;
+    const item = prepQueue.shift();
+    if (!item) {
+      pumpPrep();
+      return;
     }
-    pumpThumbs();
-  }, 120);
+    const key = itemKey(item);
+    if (revealedKeys.has(key)) {
+      prepStates.set(key, "done");
+      pumpPrep();
+      return;
+    }
+    prepActive += 1;
+    prepStates.set(key, "grabbing");
+    try {
+      await grabThumb(item);
+    } finally {
+      prepActive -= 1;
+      prepStates.set(key, "done");
+      pumpPrep();
+    }
+  }, 60);
 }
 
-/** Grab one frame for a row and cache it. Bounded and self-aborting. */
-async function grabThumb(row) {
-  const item = row.item;
-  if (!item || !item.url) return;
+/** Grab one frame for an item and cache it. Bounded and self-aborting. */
+async function grabThumb(item) {
+  if (!item || !item.url) {
+    previewReady(item);
+    return;
+  }
+  const key = itemKey(item);
   const ctrl = new AbortController();
   let live = true;
   const ctx = { ctrl, urls: [], alive: () => live };
@@ -1227,7 +1383,7 @@ async function grabThumb(row) {
 
   try {
     // A finished download is the best source (offline, exact bytes).
-    const job = finishedJobFor(item.url);
+    const job = jobForItem(item);
     let attached = false;
     if (job) {
       const file = await openJobFile(job).catch(() => null);
@@ -1249,13 +1405,13 @@ async function grabThumb(row) {
     if (!attached) {
       const kind = kindOf(item);
       if (kind === "hls") {
-        const local = await lzLocalHls(ctx, item.url);
+        const local = await lzLocalHls(ctx, item.url, 0, true);
         if (local) {
           attachThumbHls(video, local, ctx);
           attached = true;
         }
       } else {
-        const local = await lzLocalFile(ctx, item.url);
+        const local = await lzLocalFile(ctx, item.url, true);
         if (local && local.url) {
           // Set src from inside the same task that produced it. The element is
           // already in the document, so this starts a real load.
@@ -1267,30 +1423,19 @@ async function grabThumb(row) {
         }
       }
     }
-  if (!attached) return;
-  // Do NOT call load() after setting src: load() resets the element to
-  // networkState HAVE_NOTHING and threw away the source we just set, which is
-  // why the grab always timed out at readyState 0. Setting src already starts
-  // the load; play() forces the decode, and the short settle lets currentSrc
-  // resolve before a frame is asked for.
-  video.play().catch(() => {});
-  await new Promise((r) => setTimeout(r, 300));
-  await waitCanPlay(video, 5000);
-  const url = await grabFrame(video, 1.5);
-  if (!url) return;
-    if (thumbCache.size >= THUMB_CACHE_MAX) {
-      const [oldestUrl, oldestBlob] = thumbCache.entries().next().value;
-      thumbCache.delete(oldestUrl);
-      try {
-        URL.revokeObjectURL(oldestBlob);
-      } catch (e) {
-        /* gone */
-      }
-    }
-    thumbCache.set(item.url, url);
-    if (row.li.isConnected && row.item && row.item.url === item.url) paintThumb(row, url);
+    if (!attached) return;
+    // Do NOT call load() after setting src: load() resets the element to
+    // networkState HAVE_NOTHING and threw away the source we just set, which is
+    // why the grab always timed out at readyState 0. Setting src already starts
+    // the load; play() forces the decode, and the short settle lets currentSrc
+    // resolve before a frame is asked for.
+    video.play().catch(() => {});
+    await new Promise((r) => setTimeout(r, 300));
+    await waitCanPlay(video, 5000);
+    const url = await grabFrame(video, 1.5);
+    if (url) setPreviewPoster(item, url);
   } catch (e) {
-    /* a thumbnail is a nicety; never let it surface */
+    /* a thumbnail is a nicety; a failure never surfaces */
   } finally {
     clearTimeout(timeout);
     live = false;
@@ -1302,15 +1447,19 @@ async function grabThumb(row) {
       /* detached */
     }
     if (video.parentNode) video.parentNode.removeChild(video);
+    // Release every object URL the grab made, except the one that became the
+    // cached poster — the row still needs that one.
+    const keep = previewPosterOf(key);
     for (const u of ctx.urls) {
-      if (!thumbCache.has(item.url) || thumbCache.get(item.url) !== u) {
-        try {
-          URL.revokeObjectURL(u);
-        } catch (e) {
-          /* gone */
-        }
+      if (u === keep) continue;
+      try {
+        URL.revokeObjectURL(u);
+      } catch (e) {
+        /* gone */
       }
     }
+    // Whatever the outcome, the gate opens: a row is never hidden forever.
+    previewReady(item);
   }
 }
 
@@ -1419,9 +1568,18 @@ function selectedVariant(select) {
 // ---------------------------------------------------------------------------
 
 function renderItems() {
+  // Feed the prep queue for EVERY listable item, shown or not: a gated row has
+  // no DOM to observe, so its frame grab is what lets it appear at all.
+  for (const item of scanItems) if (visibleItem(item)) queueThumb(item);
+
   // Dead URLs sink to the bottom: they are still shown (so the row does not
   // blink away mid-page), but they no longer sit among the usable sources.
-  const list = scanItems.filter(visibleItem).sort((a, b) => goneRank(a) - goneRank(b));
+  // Rows are gated on their preview: an item is deliberately listable (has an
+  // address) but is not DRAWN until its preview image exists — see previewReady.
+  const list = scanItems
+    .filter(visibleItem)
+    .filter(visibleReady)
+    .sort((a, b) => goneRank(a) - goneRank(b));
   const keep = new Set();
 
   for (const item of list) {
@@ -1703,13 +1861,6 @@ function openPeekBox(row) {
 function closePeekBox(row) {
   const tile = row && row.refs.peek;
   if (!tile) return;
-  // The scene strip belongs to this open window only; clear it so a reopened
-  // peek starts from the video again instead of a stale row of frames.
-  const strip = row.refs.strip;
-  if (strip) {
-    strip.classList.remove("is-shown");
-    strip.textContent = "";
-  }
   if (!tile.classList.contains("is-live")) {
     for (const prop of ["width", "height", "left", "top"]) tile.style.removeProperty(prop);
     return;
@@ -1731,10 +1882,32 @@ function paintPeekTile(row) {
   // A non-previewable row must not be a tab stop either; aria-disabled alone
   // still leaves the element focusable.
   tile.tabIndex = playable ? 0 : -1;
+  // The picture the preview opens with — the row's own frame — so the window is
+  // never a black box while its first bytes are on the wire.
+  const poster = posterFor(row);
+  if (row.refs.poster) {
+    const wanted = poster || "";
+    if (row.refs.poster.getAttribute("data-src") !== wanted) {
+      row.refs.poster.setAttribute("data-src", wanted);
+      if (wanted) row.refs.poster.src = wanted;
+      else row.refs.poster.removeAttribute("src");
+    }
+    row.refs.poster.hidden = !wanted;
+  }
+  const hasPoster = !!poster;
+  if (tile.classList.contains("has-poster") !== hasPoster) tile.classList.toggle("has-poster", hasPoster);
   // The glyph is the resting state of the tile and the "working on it" state
   // once the window is open; it only steps aside for actual moving pixels.
-  if (row.refs.idle) setHidden(row.refs.idle, peek.row === row && peek.playing);
+  if (row.refs.idle) setHidden(row.refs.idle, (peek.row === row && peek.playing) || hasPoster);
   setAttr(tile, "aria-disabled", playable ? "false" : "true");
+}
+
+/** The preview picture for a row: the grabbed frame, else the page's poster. */
+function posterFor(row) {
+  const item = row && row.item;
+  if (!item) return "";
+  const cached = previewPosterOf(itemKey(item));
+  return cached || str(item.poster);
 }
 
 /** Where the pointer last was, as the browser reported it. Used to decide, when
@@ -1850,12 +2023,12 @@ function peekStop(reason) {
   }
   for (const url of peek.urls) URL.revokeObjectURL(url);
   peek.urls.length = 0;
-  for (const built of peek.stripFrames) built.revoke();
   peek.stripFrames.length = 0;
   peek.stripToken = -1;
   const row = peek.row;
   peek.row = null;
   peek.remote = false;
+  peek.full = false;
   peek.playing = false;
   if (row) {
     closePeekBox(row);
@@ -1868,7 +2041,11 @@ function peekStop(reason) {
 function peekRestart() {
   const row = peek.row;
   if (!row) return;
+  // `peekStop` clears `full`; the click-to-play choice must survive the
+  // restart, so it is carried across explicitly.
+  const full = peek.full;
   peekStop();
+  peek.full = full;
   peekWant(row);
 }
 
@@ -1887,7 +2064,9 @@ async function peekStart(row, token) {
   media.setAttribute("playsinline", "");
   media.setAttribute("muted", "");
   media.preload = "auto";
-  media.loop = true;
+  // A montage loops (it is a handful of short scenes); a clicked, full playback
+  // does not — it plays through to the end like the real video it is.
+  media.loop = !peek.full;
   media.autoplay = true;
   media.tabIndex = -1;
   media.setAttribute("aria-hidden", "true");
@@ -1900,9 +2079,6 @@ async function peekStart(row, token) {
     peek.playing = true;
     if (row.refs.peek) row.refs.peek.classList.add("is-playing");
     if (row.refs.idle) setHidden(row.refs.idle, true);
-    // The first frame has moved, so grabbing scene frames will not fight the
-    // decoder: show the filmstrip of what the whole video contains.
-    peekFilmstrip(row, media, token);
   });
   // `play()` is asked for as soon as a source is attached, which is often before
   // a single byte has decoded: the browser may then hold the promise back, and a
@@ -1914,9 +2090,10 @@ async function peekStart(row, token) {
   };
   media.addEventListener("loadeddata", kick);
   media.addEventListener("canplay", kick);
-  // A short local clip ends on its own; the window stays open and replays.
+  // A short local clip ends on its own; a montage loops, a full playback holds
+  // its last frame.
   media.addEventListener("ended", () => {
-    if (!live()) return;
+    if (!live() || peek.full) return;
     try {
       media.currentTime = 0;
     } catch (e) {
@@ -1952,41 +2129,6 @@ async function peekStart(row, token) {
   }
   if (!live()) return;
   if (!local) peekFallback(row, source, media, token);
-}
-
-/**
- * Grab scene frames spread across the whole video and reveal them as a strip
- * under the peek window. Guarded so it runs once per peek and never fights the
- * playback it is sampling: the element is paused, scrubbed, painted and put
- * back where it was, then the strip slides in.
- *
- * Only frames from a blob: source can be painted (a cross-origin video taints
- * the canvas), which is exactly the source the localizer produced — so a peek
- * that had to fall back to the site's own URL simply shows no strip instead of
- * a row of broken boxes.
- */
-async function peekFilmstrip(row, media, token) {
-  const strip = row.refs.strip;
-  if (!strip || peek.stripToken === token) return;
-  peek.stripToken = token;
-  const duration = media.duration;
-  const times = sceneTimes(duration, 5);
-  const built = await grabStrip(media, times).catch(() => null);
-  if (!built || token !== peek.token || peek.media !== media) {
-    if (built) built.revoke();
-    return;
-  }
-  if (!built.frames.length) return;
-  strip.textContent = "";
-  for (const frame of built.frames) {
-    const img = document.createElement("img");
-    img.className = "peek__scene";
-    img.src = frame.url;
-    img.alt = "";
-    strip.appendChild(img);
-  }
-  strip.classList.add("is-shown");
-  peek.stripFrames.push(built);
 }
 
 /** The local fetch did not produce something playable: use the remote URL. A
@@ -2025,9 +2167,17 @@ function peekFallback(row, source, media, token) {
 async function peekLoad(row, source, media, token) {
   const ctx = { ctrl: peek.ctrl, urls: peek.urls, alive: () => token === peek.token };
   const item = row.item;
+  // A click-to-play window (full) plays the WHOLE video, so it streams the
+  // site's own URL progressively — the same way the screening room does — rather
+  // than localizing every segment through the panel. That keeps a long video
+  // from being downloaded just to watch it.
+  if (peek.full) {
+    peekFallback(row, source, media, token);
+    return true;
+  }
   // 1. A finished download is the best possible source: it plays offline, needs
   //    no session cookies, and is byte-identical to what the user will keep.
-  const job = finishedJobFor(item.url) || finishedJobFor(source.url);
+  const job = jobForItem(item);
   if (job) {
     const file = await openJobFile(job).catch(() => null);
     if (token !== peek.token) return true;
@@ -2049,18 +2199,22 @@ async function peekLoad(row, source, media, token) {
   }
 
   if (source.kind === "hls") {
-    // 2. A media playlist: the manifest and its first segments come through the
-    //    panel, which is what makes a cookie- or referer-guarded stream play.
-    const local = await lzLocalHls(ctx, source.url);
+    // 2. A media playlist: the manifest and a few spaced segments come through
+    //    the panel, which is what makes a cookie- or referer-guarded stream play.
+    //    A clicked window wants the whole thing, so montage is off.
+    const local = await lzLocalHls(ctx, source.url, 0, !peek.full);
     if (token !== peek.token) return true;
     if (!local) return false;
     attachPeekHls(media, local, token, () => peekFallback(row, source, media, token));
     return true;
   }
 
-  // 3. A direct file: take it whole if it is small enough, otherwise let the
-  //    element stream it from its own URL rather than play a truncated copy.
-  const local = await lzLocalFile(ctx, source.url);
+  // 3. A direct file: preview its HEAD only, never the whole thing. A multi-GB
+  //    MP4 must not be pulled across the wire just to hover it; the head plays
+  //    as a short clip, and the site's own URL is the fallback when the head
+  //    cannot stand alone (a `moov` atom at the end of the file). A clicked
+  //    window takes the file whole instead.
+  const local = await lzLocalFile(ctx, source.url, !peek.full);
   if (token !== peek.token) return true;
   if (!local) return false;
   if (local.playlist) {
@@ -2169,11 +2323,36 @@ async function lzSegmentUrl(ctx, url, range) {
   return objectUrl;
 }
 
-/** Manifest plus the first seconds of a remote media playlist, as a local VOD
- *  playlist. Returns "" when the stream cannot be localized this way
- *  (encrypted, no hls.js, no segments) so the caller can fall back to the
- *  remote URL. */
-async function lzLocalHls(ctx, url, depth) {
+/**
+ * Pick a handful of EVENLY SPACED segments, so a preview shows the whole video
+ * — start, middle and end — instead of only its first seconds. Falls back to a
+ * straight head when the playlist carries no usable durations.
+ */
+function spacedSegments(segments, count) {
+  const n = Math.max(1, Math.min(8, Math.round(count) || 1));
+  const spans = segments.map((segment, index) => ({ segment, index, d: num(segment.duration) }));
+  const total = spans.reduce((sum, s) => sum + s.d, 0);
+  if (!(total > 0) || spans.length <= n) return segments.slice(0, Math.max(n, PEEK_SEGMENTS));
+  const times = sceneTimes(total, n);
+  const picked = new Set();
+  let acc = 0;
+  let cursor = 0;
+  for (const t of times) {
+    while (cursor < spans.length - 1 && acc + spans[cursor].d < t) {
+      acc += spans[cursor].d;
+      cursor += 1;
+    }
+    picked.add(spans[cursor].index);
+  }
+  if (!picked.size) return segments.slice(0, n);
+  return [...picked].sort((a, b) => a - b).map((i) => segments[i]);
+}
+
+/** Manifest plus the first seconds (or a few spaced scenes) of a remote media
+ *  playlist, as a local VOD playlist. Returns "" when the stream cannot be
+ *  localized this way (encrypted, no hls.js, no segments) so the caller can
+ *  fall back to the remote URL. */
+async function lzLocalHls(ctx, url, depth, montage) {
   if ((depth || 0) > 2) return "";
   if (!window.Hls || (window.Hls.isSupported && !window.Hls.isSupported())) return "";
   const text = await lzText(ctx, url);
@@ -2194,14 +2373,18 @@ async function lzLocalHls(ctx, url, depth) {
     for (const variant of variants) {
       if (num(variant.bandwidth) > num(best.bandwidth)) best = variant;
     }
-    return lzLocalHls(ctx, best.uri, (depth || 0) + 1);
+    return lzLocalHls(ctx, best.uri, (depth || 0) + 1, montage);
   }
 
   // Encrypted segments need the key dance; the remote path still handles them.
   if (playlist.keys && playlist.keys.length) return "";
   const segments = (playlist.segments || []).filter((segment) => segment && segment.uri);
   if (!segments.length) return "";
-  const wanted = playlist.isLive ? segments.slice(-PEEK_SEGMENTS) : segments.slice(0, PEEK_SEGMENTS);
+  const wanted = playlist.isLive
+    ? segments.slice(-PEEK_SEGMENTS)
+    : montage
+      ? spacedSegments(segments, MONTAGE_SCENES)
+      : segments.slice(0, PEEK_SEGMENTS);
 
   const body = [
     "#EXTM3U",
@@ -2237,18 +2420,21 @@ async function lzLocalHls(ctx, url, depth) {
   return blobUrl;
 }
 
-/** A direct media file, fetched whole when it is small enough to be worth it.
- *  Returns null to mean "stream it from its own URL instead". */
-async function lzLocalFile(ctx, url) {
-  const res = await lzFetch(ctx, url).catch(() => null);
-  if (!res || !ctx.alive() || !res.ok) return null;
+/** A direct media file. `headOnly` fetches just its opening bytes (one Range
+ *  request), which is all a hover preview needs; otherwise it is taken whole
+ *  when small enough. Returns null to mean "stream it from its own URL instead". */
+async function lzLocalFile(ctx, url, headOnly) {
+  const cap = headOnly ? PEEK_HEAD_BYTES : PEEK_MAX_BYTES;
+  const res = await lzFetch(ctx, url, headOnly ? { range: `bytes=0-${cap - 1}` } : undefined).catch(() => null);
+  if (!res || !ctx.alive() || (!res.ok && res.status !== 206)) return null;
   const type = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
   if (type && !/^(video|audio|application)\//.test(type)) return null;
   const size = num(res.headers.get("content-length"));
-  // A truncated file is worse than no file: anything bigger than the cap plays
-  // from its own URL, where the element can range-request what it needs.
-  if (size && size > PEEK_MAX_BYTES) return null;
-  let blob = await lzReadCapped(ctx, res, PEEK_MAX_BYTES);
+  // Whole-file mode: a truncated file is worse than no file: anything bigger than
+  // the cap plays from its own URL, where the element can range-request what it
+  // needs. Head-only mode always truncates on purpose.
+  if (!headOnly && size && size > cap) return null;
+  let blob = await lzReadCapped(ctx, res, cap);
   if (!ctx.alive() || !blob.size) return null;
   if (await lzBlobLooksTs(blob)) {
     if (!ctx.alive()) return null;
@@ -2312,6 +2498,22 @@ function finishedJobFor(url) {
     ) ||
     null
   );
+}
+
+/**
+ * The best finished download for an item, by URL or — for a capture job, which
+ * has no URL of its own — by the job id its throwaway item carries.
+ */
+function jobForItem(item) {
+  if (!item) return null;
+  const byUrl = finishedJobFor(item.url);
+  if (byUrl) return byUrl;
+  const id = str(item.id);
+  if (/^job_/.test(id)) {
+    const jid = id.slice(4);
+    return jobs.find((job) => job.id === jid && job.state === "done") || null;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2447,7 +2649,7 @@ async function openPreview(row) {
   let mounted = false;
 
   // 1. A finished download: offline, no session, exactly the kept bytes.
-  const job = live ? null : finishedJobFor(item.url);
+  const job = live ? null : jobForItem(item);
   if (job) {
     const file = await openJobFile(job).catch(() => null);
     if (token !== previewSeq) return;
@@ -2991,7 +3193,9 @@ async function openJobPreview(job) {
   };
   const temp = createItemRow(itemKey(item));
   temp.item = item;
-  temp.live = !!job.live;
+  // A capture job is "live" only while it records; once done its bytes are on
+  // disk, so it must take the finished-file path rather than the live one.
+  temp.live = !!job.live && job.state !== "done";
   if (temp.live && temp.refs.liveBtn) temp.refs.liveBtn.hidden = true;
   openPreviewFor(temp);
 }
@@ -3172,12 +3376,15 @@ async function saveSettings() {
 function normalizeItems(reply) {
   if (!reply || !Array.isArray(reply.items)) {
     scanPending = 0;
+    scanPreparing = 0;
     return [];
   }
   const rows = reply.items.filter(visibleItem);
   // Detected but not yet row-worthy: a blob player still waiting for the page
-  // to fetch the stream behind it. Counted for the summary only.
+  // to fetch the stream behind it, or an item whose preview picture is still
+  // being fetched. Counted for the summary only.
   scanPending = reply.items.filter((i) => i && i.placeholder).length;
+  scanPreparing = reply.items.filter((i) => i && visibleItem(i) && !visibleReady(i)).length;
   return rows;
 }
 
@@ -3275,6 +3482,7 @@ function resetForTab() {
   closePreview();
   scanItems = [];
   scanPending = 0;
+  scanPreparing = 0;
   setScanBusy(true);
   dropSkeletons();
   paintSkeletons();
@@ -3511,6 +3719,7 @@ function onRuntimeMessage(msg) {
       if (Array.isArray(msg.items)) {
         scanItems = msg.items.filter(visibleItem);
         scanPending = msg.items.filter((i) => i && i.placeholder).length;
+        scanPreparing = msg.items.filter((i) => i && visibleItem(i) && !visibleReady(i)).length;
         renderSummary();
         paintItemsSoon();
         setScanBusy(false);
@@ -3583,6 +3792,7 @@ function onStorageChanged(changes, area) {
       const value = changes[key].newValue;
       scanItems = value && Array.isArray(value.items) ? value.items.filter(visibleItem) : [];
       scanPending = value && Array.isArray(value.items) ? value.items.filter((i) => i && i.placeholder).length : 0;
+      scanPreparing = value && Array.isArray(value.items) ? value.items.filter((i) => i && visibleItem(i) && !visibleReady(i)).length : 0;
       renderSummary();
       paintItemsSoon();
       setScanBusy(false);
@@ -3662,9 +3872,9 @@ window.__vgPanel = {
     urls: peek.urls.length,
   }),
   thumbDebug: () => ({
-    cached: thumbCache.size,
-    queued: thumbQueue.length,
-    observer: !!thumbObserver,
+    prepared: revealedKeys.size,
+    queued: prepQueue.length,
+    cache: previewCache.size,
     painted: document.querySelectorAll("#items .item__thumb.has-thumb").length,
   }),
 };

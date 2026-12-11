@@ -619,8 +619,8 @@ body.is-scanning .scan-pip {
 
 .item__thumb {
   position: relative;
-  width: 46px;
-  height: 46px;
+  width: 78px;
+  height: 52px;
   flex: none;
   border-radius: var(--radius-sm);
   display: grid;
@@ -785,7 +785,25 @@ body.is-scanning .scan-pip {
   place-items: center;
   cursor: pointer;
   color: var(--text-muted);
+  position: relative;
+  overflow: hidden;
   transition: border-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out);
+}
+
+/* The still picture the tile rests on — the row's own frame — so a hover shows
+   what the video IS before it starts playing. */
+.peek__poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #000;
+  border-radius: inherit;
+}
+
+.peek.has-poster .peek__idle {
+  background: color-mix(in srgb, var(--bg-deep) 35%, transparent);
 }
 
 .peek:hover,
@@ -846,44 +864,8 @@ body.is-scanning .scan-pip {
   cursor: default;
 }
 
-/* The scene filmstrip: a row of frames sampled across the whole video, so the
-   hover shows what the file contains — start, middle and end — not just the
-   few seconds the loop happens to play. It slides in under the picture once
-   the frames are ready. */
-.peek__strip {
-  display: none;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 2px;
-  padding: 2px;
-  background: var(--bg-deep);
-  border-top: var(--border-w) solid color-mix(in srgb, var(--accent) 30%, transparent);
-}
-
-.peek.is-live .peek__strip.is-shown {
-  display: grid;
-  animation: strip-in var(--dur-base) var(--ease-out);
-}
-
-.peek__scene {
-  display: block;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  object-fit: cover;
-  border-radius: var(--radius-xs);
-  background: #000;
-}
-
-@keyframes strip-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
+/* The living video fills the open window; a touch of rounded corner and shadow
+   make it read as its own small screen rather than part of the row. */
 .peek video,
 .peek__video {
   display: block;

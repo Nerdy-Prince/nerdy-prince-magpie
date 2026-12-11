@@ -3,6 +3,59 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.4.0 — 2026-12-11 — On-page one-click buttons, fast previews, preview-gated rows
+
+The user asked for the video list to show only videos that have a working
+preview, for that preview to appear almost instantly instead of downloading the
+whole video, and for one-click buttons ON the page itself (like the Telegram GIF
+bridge) — a Download and a Record ("Stream") button that work on a YouTube-style
+protected player. This release delivers all of it.
+
+### Added
+- **On-page one-click controls** (`content/overlay.js`). A small, self-effacing
+  cluster of two buttons floats over every video on the page, at its bottom-right
+  corner — exactly the shape the user asked for. It lives entirely in a Shadow
+  DOM so neither the page nor the panel can style it. One click on the chevron
+  fades the whole cluster to a faint chip and the next brings it back; the choice
+  is remembered across every site.
+- **One-click Download** from the page. It resolves the video's real stream —
+  following a `blob:`/MSE player back to the URL `webRequest` already saw — and
+  hands the ordinary engine a job, so it behaves exactly like a panel download.
+- **One-click Record (the "Stream" button).** This is the fix the user asked for:
+  a video whose bytes only ever exist as a decrypted, in-memory MSE stream (a
+  YouTube video is the canonical case) has no URL to download, so the honest way
+  to keep it is to capture the element that is already playing. The content
+  script runs a `MediaRecorder` over `video.captureStream()`, ships the pieces to
+  the offscreen document, and the recording lands in the library and the Downloads
+  list like any other saved file. It shows a live timer and stops on the second
+  click.
+- **A capture sink in the offscreen document** (the only place allowed to write
+  to disk) reuses the live-recording OPFS path, so a capture is verified, named
+  and saved by the same code as everything else.
+
+### Changed
+- **A video is listed only once its preview exists.** An item is still detected
+  and classified in the background, but its row is withheld until its preview
+  picture (a grabbed frame or the page's own poster) is ready — so every row in
+  the list has both a still picture and a working hover preview. A backstop timer
+  releases a row anyway if no frame can be produced, and reasons that can never be
+  framed (dead URL, DRM, audio-only) are never gated, so nothing is hidden forever.
+- **Hover previews are fast and show the whole video, not its first seconds.**
+  A direct file is previewed from a single small Range request of its HEAD (a few
+  MB) instead of being downloaded whole, and an HLS/DASH playlist is stitched from
+  a handful of evenly spaced scenes (start, middle, end) rather than only its
+  opening — a few small requests that feel instant.
+- **The hover window is a small, separate card** a touch larger than the row's
+  own picture, and clicking it plays the *whole* video continuously right there
+  — no more strip of disconnected frames. The screening-room button still opens
+  the full player.
+- **Row thumbnails are noticeably larger** (78×52 from 46×46) and a poster is
+  shown on the hover tile before it starts playing.
+
+### Fixed
+- Stale `thumbQueue`/`thumbCache` plumbing from the old row-observed thumbnail
+  grab, replaced by the item-fed prep queue the gate needs.
+
 ## 3.3.0 — 2026-12-11 — No torn files, no false rows, no OOM
 
 A full debug pass over the engine, the offscreen downloader and the panel found

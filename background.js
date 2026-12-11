@@ -238,6 +238,10 @@ function broadcast(message) {
   }
 }
 
+/** Coercions shared by the overlay/capture helpers, mirroring the panel's. */
+const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+const str = (v) => (typeof v === "string" ? v : "");
+
 // ---------------------------------------------------------------------------
 // Scan results, per tab (session storage)
 // ---------------------------------------------------------------------------
@@ -1032,6 +1036,143 @@ async function startJob({ tabId, item, variant, mode }) {
 }
 
 /**
+ * The URL the on-page Download button should use, resolved from whatever the
+ * page can tell us.
+ *
+ * A `blob:` (MSE) source has no fetchable URL of its own; the real media was
+ * already seen by `webRequest` and sits in this tab's scan, so the freshest
+ * non-blob row for the frame/tab is used. An ordinary `http(s)` source is
+ * reported to the scan (so the panel shows it too) and used directly.
+ */
+async function overlayDownload(senderTab, msg, frameId) {
+  const tabId = senderTab != null && senderTab >= 0 ? senderTab : msg.tabId;
+  if (tabId == null || tabId < 0) return { ok: false, error: "no tab" };
+
+  const src = str(msg.src);
+  const isBlob = !src || /^blob:/i.test(src) || /^data:/i.test(src);
+
+  if (!isBlob) {
+    // Non-blob: let the ordinary detection see it (it is what fills the panel)
+    // and start a job from it, exactly like the panel's own Download.
+    const item = await addDetected(tabId, {
+      url: src,
+      poster: msg.poster || "",
+      duration: num(msg.duration),
+      itemTitle: msg.title || "",
+      pageUrl: msg.pageUrl || (senderTab && senderTab.url) || "",
+      frameId,
+      source: "overlay",
+    });
+    if (!item) return { ok: false, error: "نشانی قابل دانلودی پیدا نشد" };
+    if (item.placeholder || !item.url) return { ok: false, error: "این ویدیو نشانی قابل دانلود ندارد" };
+    const job = await startJob({ tabId, item, variant: null, mode: "download" });
+    return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+  }
+
+  // blob: (MSE): resolve the real stream webRequest already saw for this tab.
+  const scan = await readScan(tabId);
+  const candidates = (scan.items || []).filter(
+    (i) => i && !i.placeholder && i.url && !/^blob:/i.test(i.url) && i.kind !== "unresolved"
+  );
+  if (!candidates.length) {
+    return { ok: false, error: "این ویدیو از استریم محافظت‌شده می‌آید؛ برای ذخیره از دکمهٔ «ضبط» استفاده کن" };
+  }
+  // Freshest first, preferring HLS/DASH playlists, then a real video file.
+  candidates.sort((a, b) => {
+    const rank = (i) => (i.kind === KIND.HLS ? 0 : i.kind === KIND.DASH ? 1 : i.kind === KIND.DIRECT ? 2 : 3);
+    const d = rank(a) - rank(b);
+    if (d) return d;
+    return (b.discoveredAt || 0) - (a.discoveredAt || 0);
+  });
+  const item = candidates[0];
+  // A live HLS stream can only be recorded, not snapshotted. The playlist's own
+  // "is it live?" answer is the only honest test, so it is asked for here rather
+  // than guessed from the URL.
+  let live = false;
+  if (item.kind === KIND.HLS) {
+    try {
+      const info = await sendToOffscreen({ type: "OFFSCREEN_LIST_VARIANTS", url: item.url });
+      if (info && info.ok && info.isLive === true) live = true;
+    } catch {
+      /* fall through to a normal download */
+    }
+  }
+  const job = await startJob({ tabId, item, variant: null, mode: live ? "live" : "download" });
+  return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live };
+}
+
+/**
+ * Begin a page-side capture recording: create the job record and open its sink
+ * in the offscreen document. The content script does the actual MediaRecorder
+ * work and streams chunks to `captureChunk`.
+ */
+async function captureStart(senderTab, msg) {
+  const tabId = senderTab != null && senderTab >= 0 ? senderTab : msg.tabId;
+  const format = /mp4/i.test(str(msg.mime)) ? "mp4" : "webm";
+  const job = createJob({
+    itemId: `capture_${tabId}_${Date.now().toString(36)}`,
+    tabId,
+    pageUrl: msg.pageUrl || "",
+    url: "",
+    kind: "capture",
+    title: msg.title || "recording",
+  });
+  // A capture is a live recording: it has no resumable state, and Stop saves it.
+  job.live = true;
+  job.format = format;
+  job.concurrency = 1;
+  await saveJob(job);
+  broadcast({ type: "JOB_UPDATED", job });
+
+  try {
+    await sendToOffscreen({ type: "OFFSCREEN_CAPTURE_START", job });
+  } catch (e) {
+    await updateJob(job.id, (j) =>
+      applyState(j, STATE.FAILED, { error: { code: ERROR.NETWORK, message: String(e) } })
+    );
+    broadcast({ type: "JOB_UPDATED", jobId: job.id });
+    return { ok: false, error: "downloader unavailable" };
+  }
+  return { ok: true, jobId: job.id };
+}
+
+async function captureChunk(msg) {
+  if (!msg || !msg.jobId) return { ok: false };
+  return sendToOffscreen({ type: "OFFSCREEN_CAPTURE_CHUNK", jobId: msg.jobId, data: msg.data });
+}
+
+async function captureAbort(msg) {
+  if (!msg || !msg.jobId) return { ok: false };
+  await sendToOffscreen({ type: "OFFSCREEN_CAPTURE_ABORT", jobId: msg.jobId }).catch(() => null);
+  const job = (await listJobs())[msg.jobId];
+  if (job && RUNNING_STATES.includes(job.state)) {
+    await updateJob(msg.jobId, (j) => applyState(j, STATE.FAILED, { note: "recording did not start" }));
+    broadcast({ type: "JOB_UPDATED", jobId: msg.jobId });
+  }
+  await removeRefererRule(msg.jobId);
+  return { ok: true };
+}
+
+async function captureClose(msg) {
+  if (!msg || !msg.jobId) return { ok: false, error: "no job" };
+  const job = (await listJobs())[msg.jobId];
+  if (!job) return { ok: false, error: "no such job" };
+  await updateJob(msg.jobId, (j) => applyState(j, STATE.FINALIZING, { note: "saving the recording" }));
+  broadcast({ type: "JOB_UPDATED", jobId: msg.jobId });
+  const reply = await sendToOffscreen({ type: "OFFSCREEN_CAPTURE_CLOSE", job });
+  if (!reply || reply.ok !== true) {
+    // Nothing was recorded (or the sink failed): settle the job honestly instead
+    // of leaving it parked on `finalizing` forever.
+    await updateJob(msg.jobId, (j) =>
+      applyState(j, STATE.FAILED, { note: (reply && reply.error) || "the recording could not be saved" })
+    );
+    broadcast({ type: "JOB_UPDATED", jobId: msg.jobId });
+    return reply || { ok: false, error: "no response" };
+  }
+  return reply;
+}
+
+/**
  * Hand a job to the offscreen worker, and keep asking while it is still busy.
  *
  * The worker refuses a job whose previous run it still believes is alive, and
@@ -1813,6 +1954,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           reply({ ok: true });
         })
         .catch((e) => reply({ ok: false, error: (e && e.message) || String(e) }));
+      return true;
+    }
+
+    // ---- on-page overlay ------------------------------------------------
+    // The floating buttons on the page are a convenience, not the panel: they
+    // resolve the media the page is actually playing (a `blob:` player such as
+    // YouTube's included) and hand the ordinary engine a job, so the download
+    // behaves exactly like one started from the panel.
+    case "OVERLAY_DOWNLOAD": {
+      overlayDownload(senderTab, msg, frameId)
+        .then((r) => reply(r),
+        (e) => reply({ ok: false, error: (e && e.message) || String(e) }));
+      return true;
+    }
+
+    case "CAPTURE_START": {
+      captureStart(senderTab, msg)
+        .then((r) => reply(r), (e) => reply({ ok: false, error: (e && e.message) || String(e) }));
+      return true;
+    }
+
+    case "CAPTURE_CHUNK": {
+      captureChunk(msg)
+        .then(() => reply({ ok: true }), (e) => reply({ ok: false, error: String(e) }));
+      return true;
+    }
+
+    case "CAPTURE_ABORT": {
+      captureAbort(msg)
+        .then(() => reply({ ok: true }), (e) => reply({ ok: false, error: String(e) }));
+      return true;
+    }
+
+    case "CAPTURE_CLOSE": {
+      captureClose(msg)
+        .then((r) => reply(r), (e) => reply({ ok: false, error: (e && e.message) || String(e) }));
       return true;
     }
 
