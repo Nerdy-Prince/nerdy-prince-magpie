@@ -136,3 +136,105 @@ export function verifyOutput(kind, bytes, opts = {}) {
   }
   return { ok: false, format: kind, reasons: [`unknown output format ${kind}`] };
 }
+
+/**
+ * Streaming verification — verifies a finished download WITHOUT reading the
+ * whole file into memory.
+ *
+ * Why: reading a multi-GB HLS/DASH download (or a long live recording) into one
+ * Uint8Array in the offscreen renderer made it OOM-killed exactly at the
+ * VERIFYING/FINALIZING step, when the bytes were already safely on disk. The TS
+ * and MP4 checks are both position-based, so they can be satisfied from a small
+ * head chunk, a small tail chunk, and a handful of sampled windows.
+ *
+ * @param {"ts"|"mp4"} kind
+ * @param {number} totalSize bytes on disk
+ * @param {(start:number,end:number)=>Promise<Uint8Array>} readRange
+ */
+export async function verifyOutputStream(kind, totalSize, readRange) {
+  const SIZE = Number(totalSize) || 0;
+  if (SIZE <= 0) return { ok: false, format: kind, reasons: ["empty stream"] };
+
+  if (kind === "ts") {
+    const reasons = [];
+    if (SIZE % TS_PACKET_SIZE !== 0) {
+      reasons.push(`size ${SIZE} is not a multiple of ${TS_PACKET_SIZE} (remainder ${SIZE % TS_PACKET_SIZE})`);
+    }
+    // First and last packets are the decisive ones for a truncated tail.
+    const first = await readRange(0, Math.min(SIZE, TS_PACKET_SIZE * 4));
+    if (first[0] !== 0x47) reasons.push("no 0x47 sync byte at offset 0");
+    const lastOff = Math.floor((SIZE - 1) / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+    const tail = await readRange(lastOff, Math.min(SIZE, lastOff + TS_PACKET_SIZE * 2));
+    if (tail.length && tail[0] !== 0x47) {
+      reasons.push(`no 0x47 sync byte at the last packet (offset ${lastOff})`);
+    }
+    // A few mid-file sample windows catch a misalignment that landed on a
+    // packet boundary (a splice), which size+edges alone would miss.
+    const samples = 6;
+    for (let i = 1; i <= samples; i++) {
+      const off = Math.floor((SIZE / (samples + 1)) * i);
+      const aligned = Math.floor(off / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+      if (aligned <= 0 || aligned + 1 >= SIZE) continue;
+      const win = await readRange(aligned, aligned + 1);
+      if (win.length && win[0] !== 0x47) {
+        reasons.push(`no 0x47 sync byte at sampled offset ${aligned}`);
+        break;
+      }
+    }
+    return { ok: reasons.length === 0, format: "ts", reasons };
+  }
+
+  if (kind === "mp4") {
+    // Walk top-level box headers by reading only 16 bytes per box (size+type,
+    // plus a 64-bit largesize when present). This visits every box boundary but
+    // reads a few dozen bytes each, never the payload.
+    const reasons = [];
+    const boxes = [];
+    let off = 0;
+    let guard = 0;
+    while (off < SIZE && guard++ < 100000) {
+      const head = await readRange(off, Math.min(SIZE, off + 16));
+      if (head.length < 8) {
+        reasons.push(`truncated box header at offset ${off}`);
+        break;
+      }
+      let size = readU32(head, 0);
+      const type = readFourcc(head, 4);
+      let header = 8;
+      if (size === 1) {
+        if (head.length < 16) {
+          reasons.push(`truncated 64-bit box header at offset ${off}`);
+          break;
+        }
+        const hi = readU32(head, 8);
+        const lo = readU32(head, 12);
+        size = hi * 2 ** 32 + lo;
+        header = 16;
+        if (!Number.isSafeInteger(size)) {
+          reasons.push(`box '${type}' largesize exceeds safe integer range`);
+          break;
+        }
+      } else if (size === 0) {
+        size = SIZE - off;
+      }
+      if (size < header) {
+        reasons.push(`box '${type}' at ${off} has invalid size ${size}`);
+        break;
+      }
+      if (off + size > SIZE) {
+        reasons.push(`box '${type}' at ${off} claims ${size} bytes but only ${SIZE - off} remain`);
+        break;
+      }
+      boxes.push({ type, offset: off, size });
+      off += size;
+    }
+    const hasMoov = boxes.some((x) => x.type === "moov");
+    if (!hasMoov) reasons.push("no moov box");
+    if (!boxes.some((x) => x.type === "mdat") && !boxes.some((x) => x.type === "moof")) {
+      reasons.push("no mdat/moof box (no media data)");
+    }
+    return { ok: reasons.length === 0, format: "mp4", reasons, boxes: boxes.map((x) => x.type) };
+  }
+
+  return { ok: false, format: kind, reasons: [`unknown output format ${kind}`] };
+}

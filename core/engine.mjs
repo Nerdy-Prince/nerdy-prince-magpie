@@ -868,8 +868,18 @@ export async function runDirect(url, store, name, opts = {}) {
   const onProgress = opts.onProgress || (() => {});
 
   try {
+    // A process killed mid-append leaves a partly written chunk past the last
+    // boundary the sidecar recorded. Appending from that offset would splice a
+    // fragment into the middle of the file and permanently misalign it — and
+    // because `have` would then be the corrupt length, every subsequent Resume
+    // would resume from the SAME broken offset, so the job could never recover.
+    // HLS/DASH already self-heal this way (see runHls); a direct file must too.
+    if (handle.unrecordedBytes > 0 && typeof handle.truncateTo === "function") {
+      await handle.truncateTo(handle.recordedSize);
+    }
     // A resumed job already has bytes on disk: ask for the rest, not the whole
-    // file again. `have` is the true on-disk length reported by the store.
+    // file again. `have` is the recorded boundary, not the (possibly torn) raw
+    // file length.
     const have = handle.size || 0;
     const firstOpts = have > 0 ? { ...reqOpts, headers: { ...(reqOpts.headers || {}), Range: `bytes=${have}-` } } : reqOpts;
 

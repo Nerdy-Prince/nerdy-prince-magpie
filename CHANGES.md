@@ -3,6 +3,47 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.3.0 — 2026-12-11 — No torn files, no false rows, no OOM
+
+A full debug pass over the engine, the offscreen downloader and the panel found
+four real bugs the unit suite could not see. Three are correctness fixes; the
+fourth removes a way the extension could crash itself on a large download.
+
+### Fixed
+- **A direct download could resume into a corrupt file, permanently (the worst
+  one).** If the browser was killed mid-append, the file kept a half-written
+  chunk past the last recorded boundary. The direct downloader then resumed from
+  the *raw file length* (garbage included), splicing the rest of the file after
+  the torn bytes and misaligning the container — and because the corrupt length
+  became the new resume point, every retry resumed from the same broken offset,
+  so the job could never recover. It now truncates back to the recorded boundary
+  before resuming, exactly as the HLS/DASH path already did.
+- **Verification read the whole file into memory.** A multi-GB download (or a
+  long live recording) was loaded as one `Uint8Array` in the offscreen document
+  at the VERIFYING step — after the bytes were already safe on disk — and the
+  renderer could be OOM-killed there. Verification is now streaming: it reads
+  small head/tail windows and walks MP4 box headers a few bytes at a time, never
+  the payload.
+- **A dead code path in the panel.** The `storage.onChanged` handler compared
+  the area NAME string against the `chrome.storage.local` *object*, so the whole
+  local branch (jobs, settings) never ran live. Now a string compare, matching
+  the session branch that was fixed in v3.2.
+- **`.m4v` / `.m4a` / `.aac` standalone files never appeared.** They were always
+  treated as stream segments, so a whole `.m4v` video or `.m4a` audio file
+  fetched via fetch/XHR could never become a row. They are now demoted to
+  "segment" only when a playlist actually exists in the same directory.
+- **A live/unseekable stream could show a fatal "corrupt file" error.** Pressing
+  End/Home on a live stream assigned `currentTime` on a stream with no seekable
+  range, which throws; the player turned that into the media-error state. The
+  seek is now refused quietly when there is nothing seekable.
+- **A dead/expired row did not visually recede.** `color: var(--muted)` named a
+  variable that does not exist, so the strike-through row kept full-contrast
+  text. Now uses the real token.
+
+### Tests
+- A new engine test proves a torn tail is discarded, not spliced in (the memory
+  store grew a `tearTail` hook for exactly this). 145 unit tests, all green.
+
 ## 3.2.0 — 2026-12-09 — Only list what actually works
 
 Videos are now listed at the moment they become usable — playable, previewable,

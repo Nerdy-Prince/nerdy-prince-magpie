@@ -3589,7 +3589,7 @@ function onStorageChanged(changes, area) {
     }
     return;
   }
-  if (area !== chrome.storage.local) return;
+  if (area !== "local") return;
   if (changes.jobs && changes.jobs.newValue) {
     const value = changes.jobs.newValue;
     setJobs(Array.isArray(value) ? value : Object.values(value));

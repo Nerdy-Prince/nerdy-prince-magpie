@@ -672,6 +672,30 @@ test("a resumed direct download asks for the remaining bytes, not the whole file
   assert.ok(bytesEqual(store.read("resume.mp4"), expected), "resumed output must be byte-identical");
 });
 
+test("a torn tail from a killed append is discarded, not spliced in", async () => {
+  await resetServer();
+  const expected = readExpected("direct.mp4");
+
+  // Seed a half download, then tear the tail: bytes on disk that no write
+  // recorded, exactly as a process killed mid-append leaves them. A naive
+  // resume would use the raw file size (half + garbage) as the Range start,
+  // splice the next download in after the garbage, and corrupt the file
+  // permanently. The engine must cut back to the recorded boundary first.
+  const store = createMemoryStore();
+  const half = Math.floor(expected.length / 2);
+  const handle = await store.open("torn.mp4");
+  await handle.append(expected.slice(0, half));
+  await handle.close();
+  store.tearTail("torn.mp4", new Uint8Array(777)); // unrecorded garbage
+
+  const res = await runDirect(`${BASE}/direct/sample.mp4`, store, "torn.mp4", {});
+  assert.equal(res.ok, true);
+  assert.ok(
+    bytesEqual(store.read("torn.mp4"), expected),
+    "a torn tail must be truncated before resuming, not spliced in",
+  );
+});
+
 test("a server that ignores Range on resume does not corrupt the file", async () => {
   await resetServer();
   const expected = readExpected("direct.mp4");

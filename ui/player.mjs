@@ -968,6 +968,18 @@ export function createPlayer(host, options = {}) {
     if (!video || !hasMedia()) return;
     let target = Number(seconds);
     if (!Number.isFinite(target)) return;
+    // A live/unseekable stream (empty seekable range, or duration Infinity) does
+    // not accept a currentTime assignment: on Chrome it throws, which the catch
+    // below turned into a fatal "فایل خراب است" error for a stream that is
+    // perfectly fine. Refuse the seek quietly instead; only a genuine assignment
+    // failure on a seekable stream is a media error.
+    let seekable = false;
+    try {
+      seekable = !!(video.seekable && video.seekable.length > 0);
+    } catch (err) {
+      seekable = false;
+    }
+    if (!seekable) return;
     const total = timeline();
     target = total ? clamp(target, 0, Math.max(0, total - 0.05)) : Math.max(0, target);
     try {

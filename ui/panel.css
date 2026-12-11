@@ -606,7 +606,7 @@ body.is-scanning .scan-pip {
 .item.is-gone .item__title {
   text-decoration: line-through;
   text-decoration-thickness: 1.5px;
-  color: var(--muted);
+  color: var(--text-faint);
 }
 
 .item.is-gone .item__thumb {

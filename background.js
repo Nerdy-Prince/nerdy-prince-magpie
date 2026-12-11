@@ -576,7 +576,27 @@ const OBSERVED_TYPES = ["media", "xmlhttprequest", "other"];
  * wasted detection work. They are observed (so a sibling request can prove the
  * playlist alive) but never promoted to a row on their own.
  */
-const SEGMENT_EXT = /\\.(ts|m4s|m4v|m4a|aac|cmfv|cmfa|cmft)(?:[?#]|$)/i;
+const SEGMENT_EXT = /\\.(ts|m4s|cmfv|cmfa|cmft)(?:[?#]|$)/i;
+
+// Extensions that are *usually* HLS/DASH segments but can also be a whole
+// standalone file: a `.m4v` video or an `.m4a`/`.aac` audio file fetched via
+// fetch/XHR with no DOM element and no playlist is a real file, not a segment.
+// Unconditionally demoting them (in SEGMENT_EXT) meant such a file could never
+// become a row. They are demoted to "segment" ONLY when an HLS/DASH playlist
+// already exists in the same directory - exactly when they really are that
+// playlist's pieces. This keeps the clutter fix without losing a real file.
+const SOFT_SEGMENT_EXT = /\.(m4v|m4a|aac)(?:[?#]|$)/i;
+
+/** Is a playlist already a row in this tab, in the same directory as `url`? */
+async function playlistSiblingExists(tabId, url) {
+  const base = segmentDir(url);
+  if (!base) return false;
+  const scan = await readScan(tabId);
+  return scan.items.some(
+    (i) => i && !i.placeholder && i.url && PLAYLIST_RE.test(i.url) && segmentDir(i.url) === base
+  );
+}
+
 
 /**
  * Is this URL a *playlist or a standalone file*, rather than a segment?
@@ -639,7 +659,7 @@ chrome.webRequest.onBeforeRequest.addListener(
 );
 
 chrome.webRequest.onResponseStarted.addListener(
-  (details) => {
+  async (details) => {
     const req = inFlight.get(details.requestId);
     inFlight.delete(details.requestId);
     if (!req || details.tabId < 0) return;
@@ -655,7 +675,15 @@ chrome.webRequest.onResponseStarted.addListener(
 
     // A playlist or a whole file is a row. A segment is not: it only proves the
     // stream it belongs to is alive, which `noteStreamAlive` records.
-    if (!isDownloadableCandidate(details.url) && cls.kind !== "hls" && cls.kind !== "dash") {
+    let downloadable;
+    if (SOFT_SEGMENT_EXT.test(details.url)) {
+      // `.m4v`/`.m4a`/`.aac` are usually segments, but with no playlist sibling
+      // they are a whole standalone file and must become a row (SOFT_SEGMENT_EXT).
+      downloadable = !(await playlistSiblingExists(details.tabId, details.url));
+    } else {
+      downloadable = isDownloadableCandidate(details.url) || cls.kind === "hls" || cls.kind === "dash";
+    }
+    if (!downloadable) {
       noteStreamAlive(details.tabId, details.url);
       return;
     }

@@ -1,6 +1,6 @@
 {
   "name": "nerdy-prince-magpie",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Magpie — collects videos and streams on any page (direct, HLS with AES-128, static DASH) with a side-panel preview, resumable verified downloads and live HLS recording.",
   "main": "background.js",
   "type": "module",

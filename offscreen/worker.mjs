@@ -20,7 +20,7 @@
 import { createOpfsStore } from "./opfs-store.mjs";
 import { resolveHls, runHls, runMerged, runLive, runDirect, request, outputExt, mimeForExt } from "../core/engine.mjs";
 import { parseMpd, buildDashPlan } from "../core/dash.mjs";
-import { verifyOutput } from "../core/verify.mjs";
+import { verifyOutput, verifyOutputStream } from "../core/verify.mjs";
 import { ERROR, JobError, STATE } from "../core/job.mjs";
 import { parsePlaylist } from "../core/hls.mjs";
 import { hlsDrmReasons, pickBestVariant, sortByQuality } from "../core/classify.mjs";
@@ -257,9 +257,7 @@ async function runHlsJob(job, url, outName, signal) {
 
   const ext = outputExt(plan.format, plan.kind);
   progress(job.id, { state: STATE.VERIFYING, bytes: result.bytesWritten });
-  const bytes = await readOut(outName);
-
-  const verification = verifyOutput(plan.format, bytes);
+  const verification = await verifyStoreFile(plan.format, outName, result.bytesWritten);
   if (!verification.ok) {
     throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${verification.reasons.join("; ")}`, {
       reasons: verification.reasons,
@@ -339,8 +337,7 @@ async function runDashJob(job, url, outName, signal) {
   }
 
   progress(job.id, { state: STATE.VERIFYING, bytes: result.bytesWritten });
-  const bytes = await readOut(outName);
-  const verification = verifyOutput("mp4", bytes);
+  const verification = await verifyStoreFile("mp4", outName, result.bytesWritten);
   if (!verification.ok) {
     throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${verification.reasons.join("; ")}`);
   }
@@ -425,8 +422,7 @@ async function runLiveJob(job, url, outName, signal) {
     note: `recorded ${secs}s (${result.segmentsDone} segments) — ${why}`,
   });
 
-  const bytes = await readOut(outName);
-  const verification = verifyOutput(plan.format, bytes);
+  const verification = await verifyStoreFile(plan.format, outName, result.bytesWritten);
   if (!verification.ok) {
     throw new JobError(ERROR.VERIFY_FAILED, `recording failed verification: ${verification.reasons.join("; ")}`, {
       reasons: verification.reasons,
@@ -459,8 +455,7 @@ async function runDirectJob(job, url, outName, signal) {
   const verifiable = { mp4: "mp4", m4v: "mp4", mov: "mp4", ts: "ts" }[fmt];
   if (verifiable) {
     progress(job.id, { state: STATE.VERIFYING, bytes: result.bytesWritten });
-    const bytes = await readOut(outName);
-    const v = verifyOutput(verifiable, bytes);
+    const v = await verifyStoreFile(verifiable, outName, result.bytesWritten);
     if (!v.ok) throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`);
   }
 
@@ -471,6 +466,22 @@ async function readOut(name) {
   const h = await store.open(name);
   try {
     return await h.readAll();
+  } finally {
+    await h.close().catch(() => {});
+  }
+}
+
+/**
+ * Verify a finished file by SAMPLING the store, never reading it all into
+ * memory. A multi-GB download read as one Uint8Array OOM-killed the offscreen
+ * renderer at the VERIFYING step (after the bytes were already safe on disk).
+ * `verifyOutputStream` reads only small head/tail/box-header windows.
+ */
+async function verifyStoreFile(kind, name, totalSize) {
+  const h = await store.open(name);
+  try {
+    const size = Number(totalSize) || h.size || 0;
+    return await verifyOutputStream(kind, size, (start, end) => h.readRange(start, end));
   } finally {
     await h.close().catch(() => {});
   }
