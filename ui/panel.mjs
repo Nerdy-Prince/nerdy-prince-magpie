@@ -66,9 +66,13 @@ const PEEK_SEGMENTS = 2;
  *  requests rather than the whole file. */
 const MONTAGE_SCENES = 4;
 /** A row is withheld until its preview image exists. This is the backstop that
- *  reveals it anyway if no frame could be produced, so a downloadable video is
- *  never hidden forever. */
+ *  gives up on a picture that never arrives: the row is then parked on the
+ *  "unavailable" shelf rather than hidden forever. */
 const PREVIEW_GATE_MS = 12000;
+/** How many times a parked (preview-failed) source is re-grabbed before it is
+ *  left alone: enough to notice a URL that came back to life, few enough never
+ *  to hammer a genuinely dead one. */
+const PREVIEW_MAX_ATTEMPTS = 3;
 /** The peek is the row's own thumbnail; closing clears the CSS classes only. */
 /** Coalesce bursts of job broadcasts into one paint. */
 const JOBS_REFRESH_MS = 120;
@@ -92,6 +96,8 @@ const STR = {
   scanNothing: "چیزی پیدا نشد",
   scanNoTab: "برگهای برای خواندن نیست",
   found: (n) => `${FA_DIGITS.format(n)} منبع در این صفحه`,
+  /** Everything listable is on the unavailable shelf rather than the main list. */
+  foundAllUnavailable: (n) => `${FA_DIGITS.format(n)} منبع ناموجود در این صفحه`,
   /** Detected, but the page has not revealed a fetchable address yet. */
   scanPending: (n) => `${FA_DIGITS.format(n)} پخش‌کننده پیدا شد · در انتظار نشانی`,
   /** Detected with an address, but its preview picture is still being fetched. */
@@ -169,6 +175,11 @@ const STR = {
   historyShow: (n) => `تاریخچه (${FA_DIGITS.format(n)})`,
   historyHide: "بستن تاریخچه",
 
+  unavailable: "ناموجود",
+  unavailableShow: (n) => `ناموجود (${FA_DIGITS.format(n)})`,
+  unavailableHide: "ناموجود · نمایش",
+  unavailableDivider: (n) => `${FA_DIGITS.format(n)} منبع ناموجود · پیش‌نمایششان آماده نشد`,
+
   pausedNote: "با دستور تو متوقف شد؛ «ادامه» از همان قطعه دنبال می‌کند.",
   interruptedNote: "پنل یا مرورگر بسته شد. «ادامه» کار را از سر می‌گیرد.",
   failedRetry: "«تلاش دوباره» از همان نقطه ادامه می‌دهد.",
@@ -208,6 +219,7 @@ const $ = (id) => document.getElementById(id);
 const el = {
   items: $("items"),
   itemsEmpty: $("items-empty"),
+  unavailableToggle: $("unavailable-toggle"),
   jobs: $("jobs"),
   jobsEmpty: $("jobs-empty"),
   tplItem: $("tpl-item"),
@@ -273,8 +285,21 @@ const jobRows = new Map();
 /** Coalesces a burst of scan updates into a single render. */
 let itemsFrame = 0;
 
+/** The id of the divider row that separates the live list from the parked
+ *  shelf. It is not an item, but it lives in the same <ul> so ordering stays
+ *  trivial and the DOM order matches what the eye reads. */
+const DIVIDER_KEY = "__np_aside_divider__";
+
 /** Whether the finished-download history is unfolded. Persisted with settings. */
 let historyOpen = false;
+
+/** Whether the "unavailable" shelf (preview-failed or dead sources) is
+ *  unfolded. Folded by default: the eye should start on the usable list. */
+let asideOpen = false;
+/** The reused divider row (live list | unavailable shelf) and its two parts. A
+ *  single node is reused so the fold the user chose survives every repaint. */
+let dividerEl = null;
+let dividerRefs = null;
 
 let activeRow = null;
 let scanTextNode = null;
@@ -596,15 +621,20 @@ function setScanLabel(text) {
 }
 
 function renderSummary() {
-  const count = scanItems.filter(visibleItem).filter(visibleReady).length;
+  const count = scanItems.filter(visibleItem).filter((item) => !itemOnShelf(item) && visibleReady(item)).length;
+  const shelf = scanItems.filter(visibleItem).filter(itemOnShelf).length;
   let label;
   if (tabId < 0) label = STR.scanNoTab;
   else if (scanBusy) label = STR.scanBusy;
   else if (count > 0) label = STR.found(count);
-  // Gated sources are detected and listable, but their picture is still on the
-  // wire: say "preparing" so a full-looking page that has not drawn its rows yet
-  // is understood, not mistaken for empty.
-  else if (scanPreparing > 0) label = STR.scanPreparing(scanPreparing);
+  // Everything found is unavailable (preview not ready, or the address is dead):
+  // they are on the shelf below, not hidden. Say so, so a full-looking page is
+  // not mistaken for empty.
+  else if (shelf > 0) {
+    // Everything found is on the shelf. If some is only waiting on a preview,
+    // say "preparing"; if it is all proven dead, say so plainly.
+    label = scanPreparing > 0 ? STR.scanPreparing(scanPreparing) : STR.foundAllUnavailable(shelf);
+  }
   // A page whose players only expose `blob:` sources has real videos that are
   // not rows yet. Saying "nothing found" there was simply false: the panel saw
   // them and is waiting for the flow behind them to be visible. The count stays
@@ -616,10 +646,10 @@ function renderSummary() {
   const pip = el.scanSummary ? el.scanSummary.querySelector(".scan-pip") : null;
   // The pip is a "we are watching this page" lamp: it only earns its place
   // when there is something to watch or work in flight.
-  setHidden(pip, !(scanBusy || count > 0 || scanPending > 0 || scanPreparing > 0 || tabId >= 0));
-  el.scanSummary && el.scanSummary.classList.toggle("is-waiting", !count && (scanPending > 0 || scanPreparing > 0));
+  setHidden(pip, !(scanBusy || count > 0 || scanPending > 0 || shelf > 0 || tabId >= 0));
+  el.scanSummary && el.scanSummary.classList.toggle("is-waiting", !count && (scanPending > 0 || shelf > 0));
 
-  setText(el.tabNote, tabId >= 0 && count > 0 ? String(count) : "");
+  setText(el.tabNote, tabId >= 0 && (count + shelf) > 0 ? String(count + shelf) : "");
   setTitle(el.tabNote, tabTitle || "");
 }
 
@@ -680,6 +710,9 @@ function createItemRow(key) {
     key,
     li,
     item: null,
+    /** Which list this row is currently drawn in (the live list or the shelf).
+     *  `paintList` moves it between the two without rebuilding the element. */
+    container: null,
     refs: {
       thumb: li.querySelector("[data-thumb]"),
       kind: li.querySelector("[data-badge]"),
@@ -719,7 +752,11 @@ function createItemRow(key) {
  * from the event target via the `data-key` it already carries.
  */
 function bindListEvents() {
-  const itemsList = el.items;
+  // Bound on the whole views container, not on one list: a row can be moved
+  // between the live list and the "unavailable" shelf, and its events must
+  // follow it without re-binding. `rowOf` finds its row from the item's own
+  // `data-key`, so which list the row lives in is irrelevant.
+  const itemsList = document.getElementById("views");
   if (!itemsList) return;
 
   const rowOf = (event) => {
@@ -1238,7 +1275,21 @@ const PREVIEW_CACHE_MAX = 60;
 
 /** Keys whose picture is ready (or was given up on). */
 const revealedKeys = new Set();
-/** Per-key backstop timers: reveal a row anyway if no frame ever arrives. */
+/** Keys whose preview could not be produced and which are parked on the
+ *  "unavailable" shelf — reversible: a later successful grab promotes them back
+ *  into the live list, and a source the network proves dead parks here too. */
+const parkedKeys = new Set();
+/** How many grab attempts each key has had, so a genuinely unreachable source is
+ *  retried a couple of times and then left alone. */
+const prepAttempts = new Map();
+/** When each parked key may next be re-grabbed, so retries are spaced out. */
+const prepNextAt = new Map();
+/** Base spacing between automatic retries of a parked source. */
+const PREVIEW_RETRY_MS = 8000;
+/** Ceiling on that backoff, so an unreachable source is re-checked occasionally
+ *  rather than never — a page can always become reachable again. */
+const PREVIEW_RETRY_MAX_MS = 60000;
+/** Per-key backstop timers: park a row if no frame ever arrives. */
 const previewGateTimers = new Map();
 
 /** Does this item need a preview picture before it may be listed? */
@@ -1256,6 +1307,27 @@ function needsPreviewGate(item) {
 function visibleReady(item) {
   if (!needsPreviewGate(item)) return true;
   return revealedKeys.has(itemKey(item));
+}
+
+/**
+ * Is this item parked on the "unavailable" shelf rather than in the live list?
+ *
+ * Two things park an item: the network proved its address dead (403/404/expired
+ * — the old `gone` verdict), or its preview picture could not be produced (the
+ * grab failed, or the gate gave up waiting for it). While a preview is simply
+ * still being fetched the row is hidden, exactly as before — it is not parked
+ * until it has actually failed, so nothing jumps on and off the shelf.
+ *
+ * A parked row is still DRAWN (the find is never lost), just moved below the
+ * live rows and de-emphasised. It is reversible: a preview that later succeeds
+ * — or an address that comes back to life — promotes it straight back up.
+ */
+function itemOnShelf(item) {
+  if (!item) return false;
+  if (item.status === "gone") return true;
+  if (!needsPreviewGate(item)) return false;
+  if (revealedKeys.has(itemKey(item))) return false;
+  return parkedKeys.has(itemKey(item));
 }
 
 /** The stored preview state for an item key (never null). */
@@ -1294,6 +1366,10 @@ function previewPosterOf(key) {
  * The preview for this item is ready (or gave up): let its row appear. Accepts a
  * row or a bare item, so the gate can be released from the grab queue even
  * before any row exists.
+ *
+ * This is the PROMOTION path: a source parked on the "unavailable" shelf whose
+ * picture later arrives (or whose address comes back to life) is moved straight
+ * back into the live list.
  */
 function previewReady(rowOrItem) {
   const item = rowOrItem && rowOrItem.item ? rowOrItem.item : rowOrItem;
@@ -1306,21 +1382,38 @@ function previewReady(rowOrItem) {
   }
   const entry = previewEntry(key);
   entry.ready = true;
-  if (revealedKeys.has(key)) return;
+  const wasParked = parkedKeys.delete(key);
+  if (revealedKeys.has(key) && !wasParked) return;
   revealedKeys.add(key);
   paintItemsSoon();
 }
 
-/** Arm the backstop so an item whose frame never arrives is eventually shown. */
+/**
+ * Park an item on the "unavailable" shelf: its preview picture could not be
+ * produced (it is not lost — the find is still shown, just moved out of the way
+ * of the usable sources). Reversible: `previewReady` promotes it back.
+ */
+function parkPreview(rowOrItem) {
+  const item = rowOrItem && rowOrItem.item ? rowOrItem.item : rowOrItem;
+  if (!item) return;
+  const key = itemKey(item);
+  if (revealedKeys.has(key) || parkedKeys.has(key)) return;
+  parkedKeys.add(key);
+  paintItemsSoon();
+}
+
+/** Arm the backstop so an item whose frame never arrives is parked on the shelf. */
 function armPreviewGate(item) {
   if (!item || !needsPreviewGate(item)) return;
   const key = itemKey(item);
-  if (revealedKeys.has(key) || previewGateTimers.has(key)) return;
+  if (revealedKeys.has(key) || parkedKeys.has(key) || previewGateTimers.has(key)) return;
   previewGateTimers.set(
     key,
     setTimeout(() => {
       previewGateTimers.delete(key);
-      if (!revealedKeys.has(key)) previewReady(item);
+      // No picture in time: it belongs on the shelf, not in the live list. If the
+      // grab simply has not finished yet, its own completion will promote it.
+      if (!revealedKeys.has(key)) parkPreview(item);
     }, PREVIEW_GATE_MS)
   );
 }
@@ -1351,22 +1444,26 @@ function queueThumb(item) {
   // revealed row with an empty frame.
   const row = itemRows.get(key);
   if (row && row.item === item && entry.poster) paintThumb(row, entry.poster);
-  if (entry.ready || revealedKeys.has(key)) {
-    entry.ready = true;
+  // A picture (page poster or grabbed frame) settles it: the live list.
+  if (entry.poster) {
+    previewReady(item);
     return;
   }
-  if (prepStates.has(key)) return; // already queued or grabbing
   // Nothing to wait for: a row that can never show a frame is never gated.
   if (!needsPreviewGate(item)) {
     previewReady(item);
     return;
   }
-  // The page already gave us a picture; the row may appear immediately.
-  if (item.poster) {
-    previewReady(item);
-    return;
+  if (parkedKeys.has(key)) {
+    // A parked source is retried on a slow, backing-off loop so that one which
+    // becomes reachable again is promoted — but it is never hammered: a capped
+    // number of attempts, spaced further apart each time.
+    const attempts = prepAttempts.get(key) || 0;
+    const dueAt = prepNextAt.get(key) || 0;
+    if (attempts >= PREVIEW_MAX_ATTEMPTS || Date.now() < dueAt) return;
   }
-  // Arm the backstop: if no frame ever arrives the row still appears.
+  if (prepStates.get(key) === "queued" || prepStates.get(key) === "grabbing") return;
+  // Arm the backstop: if no frame arrives in time the row is parked.
   armPreviewGate(item);
   prepStates.set(key, "queued");
   prepQueue.push(item);
@@ -1394,7 +1491,7 @@ function pumpPrep() {
       return;
     }
     const key = itemKey(item);
-    if (revealedKeys.has(key)) {
+    if (revealedKeys.has(key) || previewPosterOf(key)) {
       prepStates.set(key, "done");
       pumpPrep();
       return;
@@ -1513,8 +1610,18 @@ async function grabThumb(item) {
         /* gone */
       }
     }
-    // Whatever the outcome, the gate opens: a row is never hidden forever.
-    previewReady(item);
+    // A picture means the live list; none means the source is parked on the
+    // shelf (still shown, just out of the way) and may be retried later.
+    if (keep) previewReady(item);
+    else {
+      // Record the attempt and space the next one out, so a genuinely dead
+      // source is retried a couple of times and then left quiet.
+      const attempts = (prepAttempts.get(key) || 0) + 1;
+      prepAttempts.set(key, attempts);
+      prepNextAt.set(key, Date.now() + Math.min(PREVIEW_RETRY_MS * attempts, PREVIEW_RETRY_MAX_MS));
+      prepStates.delete(key);
+      parkPreview(item);
+    }
   }
 }
 
@@ -1632,30 +1739,43 @@ function renderItems() {
   // single entry with sound.
   const dupAudio = duplicatedAudioKeys();
 
-  // Dead URLs sink to the bottom: they are still shown (so the row does not
-  // blink away mid-page), but they no longer sit among the usable sources.
-  // Rows are gated on their preview: an item is deliberately listable (has an
-  // address) but is not DRAWN until its preview image exists — see previewReady.
-  const list = scanItems
+  // Every listable item, then split: the usable ones go in the main list, the
+  // ones whose preview could not be produced (or that the network proved dead)
+  // go below a divider on the "unavailable" shelf. Nothing is dropped — a row
+  // that becomes ready again is promoted back into the live part on the next
+  // render, because both parts are the SAME list and the same row objects.
+  const listable = scanItems
     .filter(visibleItem)
-    .filter((item) => !dupAudio.has(itemKey(item)))
-    .filter(visibleReady)
+    .filter((item) => !dupAudio.has(itemKey(item)));
+  const live = listable
+    .filter((item) => visibleReady(item) && !itemOnShelf(item))
     .sort((a, b) => goneRank(a) - goneRank(b));
-  const keep = new Set();
+  const shelf = listable
+    .filter((item) => itemOnShelf(item))
+    .sort((a, b) => goneRank(a) - goneRank(b));
+  const divider = dividerNode(shelf.length);
 
-  for (const item of list) {
+  // The drawn order: live rows, then the divider (with its fold toggle), then
+  // the shelf rows. The shelf rows are always kept in the DOM (so unfolding does
+  // not rebuild them) and merely hidden while the shelf is folded.
+  const orderedKeys = [];
+  const keep = new Set();
+  for (const item of live) {
     const key = itemKey(item);
     keep.add(key);
-    let row = itemRows.get(key);
-    if (!row) {
-      row = createItemRow(key);
-      row.li.hidden = true;
-      itemRows.set(key, row);
-      el.items.appendChild(row.li);
+    orderedKeys.push(key);
+  }
+  const showShelf = shelf.length > 0 && (asideOpen || live.length === 0);
+  if (shelf.length > 0) {
+    orderedKeys.push(DIVIDER_KEY);
+    for (const item of shelf) {
+      const key = itemKey(item);
+      keep.add(key);
+      orderedKeys.push(key);
     }
-    updateItemRow(row, item);
   }
 
+  // A row whose item is not listable at all is dropped.
   for (const [key, row] of itemRows) {
     if (keep.has(key)) continue;
     if (peek.row === row) peekStop();
@@ -1664,12 +1784,73 @@ function renderItems() {
     itemRows.delete(key);
   }
 
-  orderRows(el.items, list.map(itemKey));
-  setHidden(el.itemsEmpty, list.length > 0);
+  const paint = (item, onShelf) => {
+    const key = itemKey(item);
+    let row = itemRows.get(key);
+    if (!row) {
+      row = createItemRow(key);
+      itemRows.set(key, row);
+      el.items.appendChild(row.li);
+    }
+    row.li.classList.toggle("is-aside", onShelf);
+    updateItemRow(row, item);
+  };
+  live.forEach((item) => paint(item, false));
+  shelf.forEach((item) => paint(item, true));
+
+  // The divider sits between the two groups; it is created once and reused.
+  if (shelf.length > 0 && divider) el.items.appendChild(divider);
+  orderRows(el.items, orderedKeys);
+
+  // Visibility, applied AFTER placement so a folded row never flashes:
+  //   * live rows are always visible,
+  //   * a shelf row is visible only while the shelf is unfolded.
+  for (const item of live) {
+    const row = itemRows.get(itemKey(item));
+    if (row) row.li.hidden = false;
+  }
+  for (const item of shelf) {
+    const row = itemRows.get(itemKey(item));
+    if (row) row.li.hidden = !showShelf;
+  }
+  if (divider) divider.hidden = false;
+
+  renderUnavailable(shelf.length, live.length);
+  setHidden(el.itemsEmpty, listable.length > 0);
   // With no rows but a known player, the empty state explains what is actually
   // happening instead of implying the page has no video.
-  renderEmptyState(list.length > 0);
-  for (const row of itemRows.values()) row.li.hidden = false;
+  renderEmptyState(listable.length > 0);
+}
+
+/**
+ * The divider that separates the live list from the "unavailable" shelf. One
+ * node, reused, so the fold the user chose survives every scan repaint.
+ */
+function dividerNode(count) {
+  if (!dividerEl) {
+    dividerEl = document.createElement("li");
+    dividerEl.className = "divider";
+    dividerEl.dataset.key = DIVIDER_KEY;
+    const text = document.createElement("span");
+    text.className = "divider__text";
+    dividerEl.appendChild(text);
+    dividerRefs = { text };
+  }
+  setText(dividerRefs.text, STR.unavailableDivider(count));
+  return dividerEl;
+}
+
+/** Keep the section-header control in step with the shelf: it shows the count
+ *  and folds the shelf, and it only exists while there is something to fold. */
+function renderUnavailable(count, liveCount) {
+  const toggle = el.unavailableToggle;
+  if (!toggle) return;
+  setHidden(toggle, count === 0);
+  if (count === 0) return;
+  const open = asideOpen || liveCount === 0;
+  setAttr(toggle, "aria-pressed", open ? "true" : "false");
+  toggle.title = STR.unavailableDivider(count);
+  setText(toggle, open ? STR.unavailableHide : STR.unavailableShow(count));
 }
 
 /** The list is empty: say *why* (no media at all, or a player whose address the
@@ -3330,10 +3511,12 @@ async function loadSettings() {
  *  describe this window, not the engine, so they never travel to the worker. */
 async function loadUiPrefs() {
   try {
-    const value = await chrome.storage.local.get("uiHistory");
+    const value = await chrome.storage.local.get(["uiHistory", "uiAside"]);
     historyOpen = !!(value && value.uiHistory === true);
+    asideOpen = !!(value && value.uiAside === true);
   } catch (e) {
     historyOpen = false;
+    asideOpen = false;
   }
 }
 
@@ -3386,6 +3569,7 @@ function resetForTab() {
   setScanBusy(true);
   dropSkeletons();
   paintSkeletons();
+  dropSkeletons();
   renderSummary();
   renderItems();
 }
@@ -3508,6 +3692,7 @@ function bind() {
 
   el.clearHistory && el.clearHistory.addEventListener("click", clearHistory);
   el.historyToggle && el.historyToggle.addEventListener("click", toggleHistory);
+  el.unavailableToggle && el.unavailableToggle.addEventListener("click", toggleUnavailableShelf);
 
   document.addEventListener("keydown", onKeydown);
   // A frame grab is one-at-a-time and fed from the scan, but a row that comes
@@ -3595,6 +3780,18 @@ function toggleHistory() {
   renderJobs();
   try {
     chrome.storage.local.set({ uiHistory: historyOpen });
+  } catch (e) {
+    /* a preference that cannot be saved is not worth an error message */
+  }
+}
+
+/** Unfold or fold the shelf of sources whose preview is not ready (or whose
+ *  address is dead). Folded by default; the choice is remembered, like history. */
+function toggleUnavailableShelf() {
+  asideOpen = !asideOpen;
+  renderItems();
+  try {
+    chrome.storage.local.set({ uiAside: asideOpen });
   } catch (e) {
     /* a preference that cannot be saved is not worth an error message */
   }

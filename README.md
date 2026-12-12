@@ -46,7 +46,9 @@ honest output path: nothing is re-encoded, everything is checked before it is sa
   timecode, segment rail, speed, PiP and fullscreen. A **Nerdy Prince** watermark rides the
   preview. Hover previews are stitched from a few evenly spaced scenes (start, middle, end),
   so they are fast and show the whole video. A video is listed only once its preview picture
-  exists.
+  exists; if a preview never arrives (or the address turns out to be dead), the source is moved
+  to an **"unavailable" shelf** below the list — dimmed and folded away — and back up again the
+  moment it becomes usable.
 - **On-page one-click buttons:** a small, self-effacing Download and Record cluster is anchored
   to every video's own corners — Record at the bottom-left, Download at the bottom-right — so it
   rides the picture exactly like the Telegram GIF bridge's button (Shadow-DOM isolated), and it

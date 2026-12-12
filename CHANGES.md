@@ -3,6 +3,34 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.5.0 — 2026-12-12 — A source whose preview fails moves to an "unavailable" shelf
+
+The user asked for the list to stay focused on the usable videos, with the rest
+kept but set aside — and for that to work in both directions.
+
+### Added
+- **An "unavailable" shelf under the main list.** A source whose preview picture
+  could not be produced (the grab failed, or the gate waited out its backstop)
+  and a source the network proved gone (403/404/expired) are no longer hidden or
+  interleaved: they are moved below a dashed divider, dimmed and dashed, and
+  folded away by default. The count is shown and one control unfolds them.
+- **The move is reversible.** A preview that later succeeds — or an address that
+  comes back to life — promotes the row straight back into the live list. A
+  parked source is retried a few times, spaced out, so a page that becomes
+  reachable again is noticed without a genuinely dead URL being hammered.
+- **The shelf opens itself when the main list is empty**, so a page whose only
+  finds are still being prepared (or are dead) never looks empty.
+
+### Changed
+- **A source still waiting on its first preview is still withheld** from the
+  list, exactly as before — it is parked on the shelf only once its preview has
+  actually failed, so nothing flickers on and off the shelf.
+
+### Tests
+- New `tests/e2e/shelf.mjs` (`npm run test:shelf`): proves the dead source moves
+  to the shelf, the working one stays up, the divider appears, the shelf folds
+  and unfolds, and a source that becomes reachable is listed in the main list.
+
 ## 3.4.2 — 2026-12-12 — The on-page buttons are anchored to the video's corners
 
 A design correction the user asked for: the buttons must *stick to the video*

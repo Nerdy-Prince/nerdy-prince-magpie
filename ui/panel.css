@@ -544,6 +544,72 @@ body.is-scanning .scan-pip {
   gap: var(--space-1);
 }
 
+/* ------------------------------------------------------- the unavailable shelf */
+/* Sources whose picture never arrived, or whose address the network proved
+   dead, sit under a divider below the live list rather than being hidden:
+   quieter, dashed, and folded away by default so the eye lands on what is
+   usable. Nothing is lost — a row that comes back to life moves straight up. */
+
+.divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-1) 0;
+  border-top: var(--border-w) dashed var(--line);
+  color: var(--text-faint);
+  font: 600 var(--text-xs) / 1.4 var(--font-sans);
+}
+
+.divider__text {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.divider__toggle {
+  flex: none;
+}
+
+.items .item.is-aside {
+  opacity: 0.78;
+  border-style: dashed;
+}
+
+.items .item.is-aside .item__thumb {
+  filter: grayscale(0.6);
+}
+
+/* ---------------------------------------------------- the unavailable shelf */
+/* Sources whose picture never arrived, or whose address the network proved
+   dead, are moved down here rather than hidden: the main list stays short and
+   worth reading, and nothing found is lost. The whole shelf folds away by
+   default and is visually quieter than the live list above it. */
+
+.group--aside {
+  margin-top: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: var(--border-w) dashed var(--line);
+}
+
+.group--aside .group__head h2 {
+  font-size: var(--text-md);
+  color: var(--text-muted);
+}
+
+.group--aside .group__head h2::before {
+  background: var(--text-faint);
+}
+
+.items--aside .item {
+  opacity: 0.82;
+}
+
+.items--aside .item__thumb {
+  filter: grayscale(0.6);
+}
+
 #tab-note {
   margin-inline-start: auto;
 }
@@ -602,7 +668,6 @@ body.is-scanning .scan-pip {
   opacity: 0.6;
   border-style: dashed;
 }
-
 .item.is-gone .item__title {
   text-decoration: line-through;
   text-decoration-thickness: 1.5px;

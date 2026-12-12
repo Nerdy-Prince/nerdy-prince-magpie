@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Unavailable shelf page</title></head>
+<body style="font:14px sans-serif;background:#111;color:#ddd;margin:0;padding:24px">
+  <h1>The unavailable shelf</h1>
+  <p>One video works and one address is dead. The dead one must be moved to the
+     shelf below the divider (dimmed, dashed) and folded away by default — while
+     the working one stays in the main list. Nothing may disappear.</p>
+
+  <video id="good" src="/direct/sample.mp4" controls width="480"></video>
+  <video id="dead" src="/missing/not-there.mp4" controls width="480"></video>
+
+  <script>
+    // The test can point the "dead" element at a real file and back, to prove
+    // the shelf is reversible: a source that becomes reachable again leaves it.
+    window.__revive = () => {
+      const v = document.getElementById('dead');
+      v.src = '/hls_ts/master.m3u8';
+      v.load();
+    };
+  </script>
+</body>
+</html>
