@@ -3,6 +3,42 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.6.0 — 2026-12-12 — Downloads keep their sound; the toggle moves off the player
+
+Two bugs the user hit in real use.
+
+### Fixed
+- **Split-audio downloads no longer come out silent.** A very common real-world
+  HLS shape — a master whose variant names an `AUDIO` group while its `CODECS`
+  string lists *both* an audio and a video codec (which most CDNs do) — was
+  resolved as a single-track plan: the audio rendition was never fetched, and the
+  finished MP4 had no soundtrack. The variant's `AUDIO` attribute is now the
+  authoritative signal, so the separate rendition is downloaded and remuxed as it
+  should be. A variant that genuinely carries its own audio in-band is detected
+  from the downloaded bytes and left alone, so nothing is ever double-tracked.
+- **A fitting bug in the same area:** if the audio rendition could not be
+  fetched, the whole download used to fail and nothing was kept. The picture is
+  now promoted on its own and the job says exactly what was lost.
+
+### Changed
+- **The master (show/hide) button moved to the top of the video.** It used to sit
+  in the bottom-right corner beside Download — exactly where the player's own
+  fullscreen/settings buttons live, so it covered them. It now sits at the
+  video's top-centre, clear of the player's control bar and of both action
+  buttons, and it is 32x30 px — small, but still an easy tap target. The two
+  action buttons stay welded to the bottom corners.
+
+### Tests
+- New `tests/e2e/audio.mjs` (`npm run test:audio`): downloads the CDN-shaped
+  split master in a real browser and runs `ffprobe` on the file the browser wrote
+  to disk, proving it holds a decodable audio stream — not merely that it
+  advertises one.
+- `tests/engine.test.mjs`: a CDN-shaped master (both codecs on the variant) must
+  still resolve and download its `AUDIO` rendition; a variant that carries audio
+  in-band must not be double-tracked.
+- `tests/e2e/anchors.mjs`: the master toggle must sit at the video's top, clear
+  of the player's controls, and survive a move and a resize.
+
 ## 3.5.0 — 2026-12-12 — A source whose preview fails moves to an "unavailable" shelf
 
 The user asked for the list to stay focused on the usable videos, with the rest

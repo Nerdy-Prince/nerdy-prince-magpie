@@ -32,10 +32,12 @@ const READ = `(() => {
     const right = sr && sr.querySelector('.corner--right');
     const rec = sr && sr.querySelector('button.rec');
     const dl = sr && sr.querySelector('button.dl');
+    const toggle = sr && sr.querySelector('button.toggle');
     if (left) out.recCorner = box(left);
     if (right) out.dlCorner = box(right);
     if (rec) out.rec = box(rec);
     if (dl) out.dl = box(dl);
+    if (toggle) out.toggle = box(toggle);
   }
   return out;
 })()`;
@@ -155,6 +157,36 @@ try {
     "neither control sits mid-picture",
     g.rec.y > g.video.y + g.video.h * 0.6 && g.dl.y > g.video.y + g.video.h * 0.6,
     `rec.y=${Math.round(g.rec.y)} dl.y=${Math.round(g.dl.y)} video.y+h=${Math.round(g.video.y + g.video.h)}`
+  );
+
+  // 6. The master toggle must NOT sit on the player's own control bar (the
+  // bottom strip) nor overlap the two action buttons — it lives at the top.
+  check(
+    "the master toggle sits at the video's TOP, clear of the player controls",
+    g.toggle && g.toggle.y <= g.video.y + 16,
+    `toggle.y=${g.toggle && Math.round(g.toggle.y)} video.y=${Math.round(g.video.y)}`
+  );
+  check(
+    "the master toggle is horizontally centred and does not overlap the action buttons",
+    g.toggle &&
+      near(g.toggle.x + g.toggle.w / 2, g.video.x + g.video.w / 2, 24) &&
+      g.toggle.y + g.toggle.h <= g.rec.y,
+    `toggle=${JSON.stringify(g.toggle)} rec.y=${g.rec && Math.round(g.rec.y)}`
+  );
+  check(
+    "the master toggle is small but still a comfortable tap target",
+    g.toggle && g.toggle.w >= 24 && g.toggle.h >= 24,
+    g.toggle ? `${Math.round(g.toggle.w)}x${Math.round(g.toggle.h)}` : "no toggle"
+  );
+
+  // 7. The toggle must survive a move and a resize exactly like the corners.
+  await page.evaluate(`window.__size(360, 202); true`);
+  await sleep(500);
+  g = await page.evalSync(READ);
+  check(
+    "the master toggle stays at the top after a resize",
+    g.toggle && g.toggle.y <= g.video.y + 16 && near(g.toggle.x + g.toggle.w / 2, g.video.x + g.video.w / 2, 24),
+    `toggle=${JSON.stringify(g.toggle)} video=${JSON.stringify(g.video)}`
   );
 
   await closePage(browser, page);

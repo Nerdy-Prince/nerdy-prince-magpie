@@ -357,6 +357,62 @@ test("split-audio HLS downloads both tracks and remuxes them, copying every samp
   );
 });
 
+test("a CDN master that lists BOTH codecs on the variant still downloads its AUDIO rendition", async () => {
+  // The regression: most real CDNs write `CODECS="avc1...,mp4a..."` on the
+  // variant while keeping the audio in the separate rendition group. Keying off
+  // "the codec string looks video-only" skipped the rendition and saved a silent
+  // MP4. The AUDIO attribute is the authoritative signal and must win.
+  await resetServer();
+  const plan = await resolveHls(`${BASE}/hls_split/master-cdn.m3u8`);
+
+  assert.ok(plan.audio, "the AUDIO group must be resolved even when CODECS lists an audio codec");
+  assert.equal(plan.mergeable, true);
+
+  const store = createMemoryStore();
+  const res = await runMerged(plan, store, "cdn.mp4");
+  assert.equal(res.ok, true, res.error ? `failed: ${res.error.message}` : "");
+  assert.equal(res.merged, true);
+
+  const { tracks, audio } = parseTracks(store.read("cdn.mp4"));
+  assert.deepEqual(
+    tracks.map((t) => t.type),
+    ["vide", "soun"],
+    "the finished file must carry the soundtrack, not just the picture"
+  );
+  assert.equal(audio.codec, "mp4a");
+});
+
+test("a variant that carries its own audio in-band is NOT double-soundtracked", async () => {
+  // The mirror guard: if the master names an AUDIO group but the variant's media
+  // playlist already holds the audio (as the muxed fixtures do), the merge must
+  // be skipped so the file keeps exactly ONE audio track.
+  await resetServer();
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=480x270,CODECS="avc1.42c01e,mp4a.40.2",AUDIO="aud"',
+    // hls_fmp4/v0 is a MUXED fMP4 variant: it already carries the audio.
+    "../hls_fmp4/v0/index.m3u8",
+    "",
+  ].join("\n");
+  const url = `${BASE}/hls_split/inband-master.m3u8`;
+  fs.writeFileSync(path.join(FX, "hls_split", "inband-master.m3u8"), master);
+  try {
+    const plan = await resolveHls(url);
+    const store = createMemoryStore();
+    const res = await runMerged(plan, store, "inband.mp4");
+    assert.equal(res.ok, true, res.error ? `failed: ${res.error.message}` : "");
+    assert.equal(res.mergeSkipped, "variant-carries-audio");
+
+    const { tracks, audio, video } = parseTracks(store.read("inband.mp4"));
+    assert.equal(tracks.filter((t) => t.type === "soun").length, 1, "exactly one audio track");
+    assert.ok(video && audio, "the picture and its in-band sound both survive");
+  } finally {
+    fs.unlinkSync(path.join(FX, "hls_split", "inband-master.m3u8"));
+  }
+});
+
 test("a merged output replaces whatever a killed attempt left behind", async () => {
   await resetServer();
   const plan = await resolveHls(`${BASE}/hls_split/master.m3u8`);

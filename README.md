@@ -51,10 +51,15 @@ honest output path: nothing is re-encoded, everything is checked before it is sa
   moment it becomes usable.
 - **On-page one-click buttons:** a small, self-effacing Download and Record cluster is anchored
   to every video's own corners — Record at the bottom-left, Download at the bottom-right — so it
-  rides the picture exactly like the Telegram GIF bridge's button (Shadow-DOM isolated), and it
-  can be faded away on one click.
+  rides the picture exactly like the Telegram GIF bridge's button (Shadow-DOM isolated). A tiny
+  master toggle at the video's **top-centre** — deliberately off the player's own control bar —
+  fades the two buttons away on one click and brings them back on the next.
   **Record** captures the element that is playing, so a protected `blob:`/MSE player — a YouTube
   video is the canonical case — can still be saved.
+- **Split audio is joined, not dropped:** a stream whose soundtrack lives in its own HLS rendition
+  or DASH adaptation set is downloaded on both tracks and **remuxed into one file with sound**
+  (coded samples copied verbatim — no re-encode). This holds for the common CDN shape whose variant
+  lists both codecs while still demuxing the audio.
 
 ### Install (unpacked)
 
@@ -91,7 +96,6 @@ use disjoint class namespaces (`.item/.job` vs `.npp-`).
 ### What changed in 3.0
 
 Correctness fixes, each locked by a test:
-
 - **Download completion can no longer be lost.** The download→job handoff lived in an
   in-memory map, so a service-worker eviction during a download stranded the job on
   `finalizing`. It is now persisted in `storage.session` and reconciled on every wake.
@@ -125,8 +129,9 @@ Correctness fixes, each locked by a test:
 ```bash
 npm run fixtures      # rebuild the fixtures (needs ffmpeg)
 npm run lint          # syntax, extension drift, manifest, MV3
-npm test              # 137 unit tests
+npm test              # unit tests
 npm run test:e2e      # loads the extension in Chrome for Testing
+npm run test:audio    # real download + ffprobe: the output file has sound
 ```
 
 ### Legal note
@@ -164,9 +169,14 @@ site's rules is the user's responsibility.
 - **پیش‌نمایش:** کاشی بی‌صدا روی هاور و یک اتاق نمایش کامل با ترابری، تایم‌کد، نوار قطعه،
   سرعت، PiP و تمام‌صفحه. واترمارک **Nerdy Prince** روی پیش‌نمایش می‌آید.
 - **دکمه‌های یک‌کلیکی روی صفحه:** یک خوشهٔ کوچک و مینیمال دانلود و ضبط در گوشهٔ
-  پایین-راست هر ویدیو (جداشده در Shadow DOM) که با یک کلیک محو می‌شود. دکمهٔ **ضبط**
-  خودِ عنصر در حال پخش را ضبط می‌کند، پس از پس پخش‌کنندهٔ محافظت‌شده (MSE/`blob:`،
-  مثل یوتیوب) هم برمی‌آید.
+  پایین-چپ (ضبط) و پایین-راست (دانلود) هر ویدیو (جداشده در Shadow DOM) که دقیقاً به خودِ
+  تصویر می‌چسبد. یک دکمهٔ کوچکِ محو/نمایش در **بالای ویدیو** (دور از نوار کنترل پخش‌کننده)
+  هر دو دکمه را با یک کلیک محو و دوباره ظاهر می‌کند. دکمهٔ **ضبط** خودِ عنصر در حال پخش را
+  ضبط می‌کند، پس از پس پخش‌کنندهٔ محافظت‌شده (MSE/`blob:`، مثل یوتیوب) هم برمی‌آید.
+- **صدای جداگانه ادغام می‌شود، نه دور ریخته:** اگر صدای یک استریم در رندیشن جداگانهٔ HLS یا
+  مجموعهٔ DASH باشد، هر دو مسیر دانلود و در یک فایل **با صدا** ریمکس می‌شوند (بایت‌های کدشده
+  دست‌نخورده — بدون انکود مجدد). این برای شکل رایج CDN هم که روی variant هر دو کدک را
+  می‌نویسد ولی صدا را جدا نگه می‌دارد برقرار است.
 
 ### نصب (Unpacked)
 
@@ -223,8 +233,9 @@ site's rules is the user's responsibility.
 ```bash
 npm run fixtures      # ساخت دوبارهٔ fixtureها (نیاز به ffmpeg)
 npm run lint          # سینتکس، drift پسوندها، مانیفست، MV3
-npm test              # ۱۳۷ تست واحد
+npm test              # تست‌های واحد
 npm run test:e2e      # بارگذاری اکستنشن در Chrome for Testing
+npm run test:audio    # دانلود واقعی + ffprobe: فایل خروجی صدا دارد
 ```
 
 ### نکتهٔ حقوقی

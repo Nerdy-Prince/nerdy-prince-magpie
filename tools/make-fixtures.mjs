@@ -386,6 +386,23 @@ function buildHlsSplit() {
     ].join("\n")
   );
 
+  // The CDN-shaped master: identical to the one above EXCEPT the variant's
+  // CODECS lists BOTH codecs (as most real CDNs do) while the audio still lives
+  // in the separate rendition. This is the exact shape that used to be skipped —
+  // the codec-only rule saw "audio is present" and never fetched the rendition,
+  // producing a silent MP4 — so it is asserted on directly.
+  write(
+    path.join(dir, "master-cdn.m3u8"),
+    [
+      "#EXTM3U",
+      "#EXT-X-VERSION:7",
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=480x270,CODECS="avc1.42c01e,mp4a.40.2",AUDIO="aud"',
+      "video.m3u8",
+      "",
+    ].join("\n")
+  );
+
   return { dir, video: vid.length, audio: aud.length };
 }
 

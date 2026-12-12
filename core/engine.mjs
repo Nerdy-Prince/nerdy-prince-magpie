@@ -189,24 +189,36 @@ export async function resolveHls(playlistUrl, opts = {}) {
     throw new JobError(ERROR.UNSUPPORTED_FORMAT, "nested master playlists are not supported");
   }
 
-  // A separate audio rendition is only worth a second track when the chosen
-  // variant does not already carry audio. `videoOnly` comes from the CODECS
-  // attribute; without CODECS we fall back to the presence of an AUDIO group,
-  // which is the only other thing the master tells us.
+  // A separate audio rendition is worth a second track whenever the chosen
+  // variant names an AUDIO group that resolves to a usable rendition.
+  //
+  // The AUDIO attribute is the authoritative signal: per the HLS spec, a variant
+  // that references an audio group carries *video only* in its media playlist,
+  // and the soundtrack lives in the rendition. The previous rule instead waited
+  // for a video-only CODECS string (`avc1...` with no `mp4a...`), but real CDNs
+  // routinely list BOTH codecs on the variant even while demuxing the audio —
+  // so on exactly the streams that need a remux the audio rendition was skipped,
+  // the plan stayed single-track, and the finished download was a silent MP4.
+  //
+  // Trust the attribute, and fall back to the CODECS hint only to decide whether
+  // a *missing* rendition is surprising. `defaultAudioRendition` returns null
+  // when the group has no rendition with a URI (in-band audio), which is the one
+  // case where the variant really does carry its own audio.
   let audioMedia = null;
   let audioVariant = null;
   if (kind !== TRACK.AUDIO) {
     const codecs = classifyCodecs(variant.codecs);
-    const splitAudio = codecs.videoOnly || (!codecs.known && !!variant.audioGroup);
+    const rendition = variant.audioGroup ? defaultAudioRendition(first, variant) : null;
+    const splitAudio = !!rendition || codecs.videoOnly;
     if (splitAudio) {
-      const rendition = defaultAudioRendition(first, variant);
-      if (rendition) {
-        const parsed = parsePlaylist(await text(rendition.uri), rendition.uri);
+      const chosen = rendition || defaultAudioRendition(first, variant);
+      if (chosen) {
+        const parsed = parsePlaylist(await text(chosen.uri), chosen.uri);
         if (parsed.type === "master") {
           throw new JobError(ERROR.UNSUPPORTED_FORMAT, "nested master playlists are not supported");
         }
         audioMedia = parsed;
-        audioVariant = rendition;
+        audioVariant = chosen;
       }
     }
   }
@@ -742,6 +754,32 @@ export async function runMerged(plan, store, name, opts = {}) {
   const vres = await runHls({ ...plan, audio: undefined }, store, vName, optsFor("video"));
   if (!vres.ok) return vres;
 
+  // Guard against a master that declares an AUDIO group while its variant's
+  // media playlist still carries the soundtrack in-band. Merging in that case
+  // would put TWO audio tracks in the file — one of them silent padding — so
+  // the already-complete video track is kept as it is.
+  //
+  // Only the HEAD is read: for a fragmented MP4 (every split-audio plan here)
+  // the `ftyp`+`moov` sit at the very front, so a bounded window answers the
+  // question without dragging a multi-GB track into memory — the same reason
+  // verification samples windows instead of reading the file.
+  try {
+    const head = await readStoreHead(store, vName, MOOV_PROBE_BYTES);
+    if (head && parseTracks(head).audio) {
+      const moved = await promote(store, vName, name);
+      return {
+        ...moved,
+        segmentsDone: vres.segmentsDone,
+        total: vres.total,
+        format: vres.format,
+        mergeSkipped: "variant-carries-audio",
+      };
+    }
+  } catch {
+    /* An unreadable video head is not our decision to make here; the merge
+       below will report whatever is actually wrong with it. */
+  }
+
   const ares = await runHls(
     {
       ...plan,
@@ -753,7 +791,21 @@ export async function runMerged(plan, store, name, opts = {}) {
     aName,
     optsFor("audio")
   );
-  if (!ares.ok) return ares;
+  if (!ares.ok) {
+    // The soundtrack could not be fetched (expired rendition, a 404 on that
+    // group). A completed picture with no sound is still worth keeping, so the
+    // video track is promoted and the caller is told exactly what was lost —
+    // refusing the whole job here is what turns a download into nothing at all.
+    await store.remove(aName).catch(() => {});
+    const moved = await promote(store, vName, name);
+    return {
+      ...moved,
+      segmentsDone: vres.segmentsDone,
+      total: vres.total,
+      format: vres.format,
+      mergeFailed: (ares.error && ares.error.message) || "audio track failed",
+    };
+  }
 
   const vBytes = await readStore(store, vName);
   const aBytes = await readStore(store, aName);
@@ -821,6 +873,25 @@ async function commitBytes(store, to, bytes) {
 async function readStore(store, name) {
   const h = await store.open(name);
   try {
+    return await h.readAll();
+  } finally {
+    await h.close().catch(() => {});
+  }
+}
+
+/**
+ * Read only the first `max` bytes of a stored file.
+ *
+ * `ftyp`+`moov` live at the front of a fragmented MP4, so a bounded head window
+ * is enough to ask "does this track already carry audio?" without loading a
+ * multi-GB download into memory. Falls back to a full read only for a store
+ * that exposes no ranged reader (the memory store used in tests).
+ */
+const MOOV_PROBE_BYTES = 2 * 1024 * 1024;
+async function readStoreHead(store, name, max) {
+  const h = await store.open(name);
+  try {
+    if (typeof h.readRange === "function") return await h.readRange(0, Math.min(max, h.size || max));
     return await h.readAll();
   } finally {
     await h.close().catch(() => {});

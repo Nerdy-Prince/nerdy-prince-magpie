@@ -1,6 +1,6 @@
 {
   "name": "nerdy-prince-magpie",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "description": "Magpie — collects videos and streams on any page (direct, HLS with AES-128, static DASH) with a side-panel preview, resumable verified downloads and live HLS recording.",
   "main": "background.js",
   "type": "module",
@@ -37,6 +37,7 @@
     "test:capture": "node tests/e2e/capture.mjs",
     "test:anchors": "node tests/e2e/anchors.mjs",
     "test:shelf": "node tests/e2e/shelf.mjs",
+    "test:audio": "node tests/e2e/audio.mjs",
     "fixtures": "node tools/make-fixtures.mjs",
     "package": "node tools/package.mjs",
     "lint": "node tools/lint.mjs"

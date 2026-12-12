@@ -111,7 +111,25 @@
     }
     .corner--left { left: ${INSET}px; }
     .corner--right { right: ${INSET}px; }
-    .frame[data-hidden="1"] .corner { opacity: 0; pointer-events: none; transform: translateY(4px); }
+
+    /* The master toggle sits at the video's TOP-CENTER — deliberately not
+       stacked on the Download button. The player's own control bar owns the
+       bottom corners (fullscreen, settings, captions), so a chip there covered
+       the player's buttons; the top-centre of the picture is the one strip the
+       player never claims. It is the one control that is always present, so it
+       is what both tucks the two buttons away and brings them back. */
+    .toggle-wrap {
+      position: absolute;
+      top: ${INSET}px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      transition: opacity .22s ease;
+    }
+
+    .frame[data-hidden="1"] .corner,
+    .frame[data-hidden="1"] .toggle-wrap { opacity: 0; pointer-events: none; }
+    .frame[data-collapsed="1"] .corner { opacity: 0; pointer-events: none; transform: translateY(4px); }
     button {
       pointer-events: auto;
       display: inline-flex;
@@ -139,13 +157,17 @@
     .label { white-space: nowrap; }
 
     /* The whole cluster tucks into one small, faint chip until the user asks for
-       it — so it never competes with the video for attention. */
+       it — so it never competes with the video for attention. The toggle is
+       always visible (it is how they ask), sitting at the top-centre. */
     .frame[data-collapsed="1"] button:not(.toggle) { display: none; }
-    .frame[data-collapsed="1"] .toggle { opacity: .42; background: rgba(18,16,22,.4); }
-    .frame[data-collapsed="1"] .corner:hover .toggle { opacity: .95; }
+    .frame[data-collapsed="1"] .toggle { opacity: .4; background: rgba(18,16,22,.34); }
+    .toggle-wrap:hover .toggle { opacity: .96; background: rgba(28,24,34,.8); }
 
-    .toggle { min-width: 30px; padding: 0 8px; }
-    .toggle svg { width: 13px; height: 13px; }
+    /* The toggle is the master control: a touch smaller than the action buttons
+       so it stays out of the way, but never so small it is hard to hit. */
+    .toggle { min-width: 30px; height: 30px; padding: 0 8px; }
+    .toggle svg { width: 14px; height: 14px; }
+    .toggle .label { font-size: 11px; }
 
     .dl { color: #f6ecff; }
     .dl[data-busy="1"] { opacity: .6; }
@@ -197,8 +219,13 @@
     '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2v8.2M4.6 7.6 8 11l3.4-3.4M3 13.4h10"/></svg>';
   const REC_ICON =
     '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3.1" fill="currentColor" stroke="none"/><path d="M8 3.4a4.6 4.6 0 0 0-4.6 4.6"/></svg>';
-  const CHEV = (dir) =>
-    `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${dir === "left" ? "M10 4 6 8l4 4" : "M6 4l4 4-4 4"}"/></svg>`;
+  // The master toggle shows a doubled chevron: pointing down-and-in when the
+  // buttons are showing (they will tuck away), up-and-out when they are hidden
+  // (they will come back).
+  const TUCK_ICON =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5 8 9.5l4-4"/><path d="M4 10.5 8 14.5l4-4"/></svg>';
+  const SHOW_ICON =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 8 6.5l4 4"/><path d="M4 5.5 8 1.5l4 4"/></svg>';
 
   function makeHost() {
     const host = document.createElement("div");
@@ -242,7 +269,10 @@
     toggle.type = "button";
     toggle.title = "محو/نمایش دکمه‌های Magpie";
     toggle.setAttribute("aria-label", toggle.title);
-    toggle.innerHTML = hidden ? CHEV("left") : CHEV("right");
+    // `data-collapsed="1"` means the two action buttons are tucked away, so the
+    // toggle must offer to bring them back (SHOW). Otherwise it offers to tuck
+    // them away (TUCK).
+    toggle.innerHTML = hidden ? SHOW_ICON : TUCK_ICON;
 
     const dl = document.createElement("button");
     dl.className = "dl";
@@ -257,10 +287,14 @@
     rec.innerHTML = REC_ICON + '<span class="label">ضبط</span>';
 
     // Download sits flush against the bottom-right corner; Record against the
-    // bottom-left. The tiny chevron chip rides with the Download button.
-    rightCorner.append(dl, toggle);
+    // bottom-left. The master toggle rides at the top-centre, clear of both the
+    // player's own control bar and the two action buttons.
+    const toggleWrap = document.createElement("div");
+    toggleWrap.className = "toggle-wrap";
+    toggleWrap.append(toggle);
+    rightCorner.append(dl);
     leftCorner.append(rec);
-    frame.append(leftCorner, rightCorner);
+    frame.append(leftCorner, rightCorner, toggleWrap);
     root.appendChild(frame);
 
     const toast = document.createElement("div");
@@ -286,11 +320,11 @@
       const collapsed = frame.getAttribute("data-collapsed") === "1";
       if (collapsed) {
         frame.setAttribute("data-collapsed", "0");
-        toggle.innerHTML = CHEV("right");
+        toggle.innerHTML = TUCK_ICON;
         persistHidden(false);
       } else {
         frame.setAttribute("data-collapsed", "1");
-        toggle.innerHTML = CHEV("left");
+        toggle.innerHTML = SHOW_ICON;
         persistHidden(true);
       }
     });
@@ -389,7 +423,7 @@
       const want = hidden ? "1" : "0";
       if (entry.frame.getAttribute("data-collapsed") !== want) {
         entry.frame.setAttribute("data-collapsed", want);
-        entry.toggle.innerHTML = want === "1" ? CHEV("left") : CHEV("right");
+        entry.toggle.innerHTML = want === "1" ? SHOW_ICON : TUCK_ICON;
       }
     }
     schedule();

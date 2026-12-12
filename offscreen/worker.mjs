@@ -253,7 +253,10 @@ async function runHlsJob(job, url, outName, signal) {
       note: `audio track could not be joined (${result.mergeFailed}); saved the video track only`,
       mergeFailed: result.mergeFailed,
     });
-  } else if (result.mergeSkipped) {
+  } else if (result.mergeSkipped && result.mergeSkipped !== "variant-carries-audio") {
+    // `variant-carries-audio` is not a loss — the variant's own playlist already
+    // held the soundtrack (verified from the downloaded bytes), so the file has
+    // sound and there is nothing to warn about.
     progress(job.id, {
       note:
         result.mergeSkipped === "dash-audio-init-missing"
