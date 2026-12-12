@@ -3,6 +3,23 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.4.2 — 2026-12-12 — The on-page buttons are anchored to the video's corners
+
+A design correction the user asked for: the buttons must *stick to the video*
+exactly like the Telegram GIF bridge's button, not float over it.
+
+### Changed
+- **Record and Download are now welded to the video's own corners.** Record sits
+  at every video's bottom-LEFT, Download at its bottom-RIGHT — the same on every
+  video, whatever its size. Each `<video>` gets one invisible, zero-size host
+  pinned to the video's rectangle (`position: fixed` over its
+  `getBoundingClientRect`), and the two buttons are anchored to that host's
+  corners. The cluster therefore moves and scales *with the picture* instead of
+  being re-placed by guesswork, so a moving or resizing video can no longer tear
+  the buttons out of position. Verified in a real browser (Chrome for Testing):
+  the controls hold their corners after the video is moved and resized
+  (`npm run test:anchors`).
+
 ## 3.4.1 — 2026-12-12 — One video is one row; the preview lives in the row
 
 A debug pass driven by real-browser tests (Chrome for Testing) found that 3.4.0

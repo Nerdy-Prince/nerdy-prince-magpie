@@ -1,22 +1,29 @@
 // ---------------------------------------------------------------------------
 // Content script: the on-page one-click controls.
 //
-// The side panel is where Magpie is *managed*; this is where it is *used*: a
-// small, self-effacing cluster of two buttons that floats over any video on the
-// page — a one-click Download, and a one-click Record (the "Stream" button that
-// captures the video actually playing, which is the only way to save an
-// MSE/`blob:` player such as YouTube's).
+// The side panel is where Magpie is *managed*; this is where it is *used*: two
+// tiny, self-effacing one-click buttons that sit over a video — a Record button
+// at the video's bottom-LEFT corner, and a Download button at its bottom-RIGHT
+// corner.
+//
+// The buttons are *anchored*, not floating. Each video gets one host element
+// that is pinned to the video's own rectangle, and each button is pinned to a
+// corner *inside* that host with plain `left`/`right`/`bottom`. That is the same
+// model the Telegram GIF bridge uses: the control is bound to the media box
+// rather than re-placed on a drifting overlay, so it stays welded to the corner
+// through page scroll, layout shifts, resizes and fullscreen — and it moves and
+// scales *with the picture*. The previous version placed the whole cluster at
+// the video's TOP corner with a guessed width, which is exactly why a moving
+// picture tore the buttons out of position.
 //
 // Design rules, straight from the user:
+//   * Record lives at every video's bottom-LEFT corner, Download at its
+//     bottom-RIGHT corner — always, for every video, whatever its size;
 //   * tiny and minimal — it must never spoil watching the video;
-//   * it fades away completely on one click and comes back on the next;
-//   * it lives at the video's bottom-RIGHT corner, low down, like the Telegram
-//     GIF bridge's button, not floating in the middle of the picture.
+//   * it fades away completely on one click and comes back on the next.
 //
-// The controls are rendered inside a Shadow DOM so neither the page's CSS nor
-// the extension's can leak into the other, and they are `position: fixed`,
-// re-tracked to the video's rectangle every frame the video is on screen — which
-// keeps them correct through page scroll, layout shifts and fullscreen alike.
+// Everything is rendered inside a Shadow DOM so neither the page's CSS nor the
+// extension's can leak into the other.
 //
 // Crafted with NP Developer by Nerdy Prince
 // ---------------------------------------------------------------------------
@@ -26,7 +33,7 @@
   globalThis.__npMagpieOverlay = true;
 
   const HIDE_KEY = "npMagpieOverlayHidden";
-  /** How far in from the video's corner the cluster sits. */
+  /** How far in from the video's corner each button sits. */
   const INSET = 10;
   /** A video must be at least this big to deserve controls (skips thumbnails). */
   const MIN_W = 220;
@@ -34,10 +41,9 @@
   /** Don't let more than this many clusters exist at once. */
   const MAX_VIDEOS = 24;
 
-  /** One entry per live <video>: its element, its shadow host, and its buttons. */
+  /** One entry per live <video>: its element, its shadow host, its buttons. */
   const live = new Map(); // HTMLVideoElement -> record
   let byVideo = new WeakMap();
-  let shadowStyleInjected = false;
   let raf = 0;
   let paused = false;
 
@@ -85,17 +91,27 @@
 
   const CSS = `
     :host { all: initial; }
-    .wrap {
-      position: fixed;
+    /* The host is an invisible frame pinned to the video's own rectangle. The
+       buttons are anchored to its corners, so they ride the picture exactly the
+       way the GIF bridge's button rides its media box. */
+    .frame {
+      position: absolute;
+      inset: 0;
       z-index: 2147483300;
+      pointer-events: none;
+      font: 500 12px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .corner {
+      position: absolute;
+      bottom: ${INSET}px;
       display: flex;
       align-items: center;
       gap: 6px;
-      font: 500 12px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      pointer-events: none;
       transition: opacity .22s ease, transform .22s ease;
     }
-    .wrap[data-hidden="1"] { opacity: 0; pointer-events: none; transform: translateY(4px); }
+    .corner--left { left: ${INSET}px; }
+    .corner--right { right: ${INSET}px; }
+    .frame[data-hidden="1"] .corner { opacity: 0; pointer-events: none; transform: translateY(4px); }
     button {
       pointer-events: auto;
       display: inline-flex;
@@ -124,9 +140,9 @@
 
     /* The whole cluster tucks into one small, faint chip until the user asks for
        it — so it never competes with the video for attention. */
-    .wrap[data-collapsed="1"] button:not(.toggle) { display: none; }
-    .wrap[data-collapsed="1"] .toggle { opacity: .42; background: rgba(18,16,22,.4); }
-    .wrap[data-collapsed="1"]:hover .toggle { opacity: .95; }
+    .frame[data-collapsed="1"] button:not(.toggle) { display: none; }
+    .frame[data-collapsed="1"] .toggle { opacity: .42; background: rgba(18,16,22,.4); }
+    .frame[data-collapsed="1"] .corner:hover .toggle { opacity: .95; }
 
     .toggle { min-width: 30px; padding: 0 8px; }
     .toggle svg { width: 13px; height: 13px; }
@@ -152,8 +168,11 @@
     .time { font-variant-numeric: tabular-nums; font-size: 11px; opacity: .92; }
 
     .toast {
-      position: fixed;
+      position: absolute;
       z-index: 2147483301;
+      left: 50%;
+      bottom: 48px;
+      transform: translate(-50%, 6px);
       max-width: 260px;
       padding: 8px 12px;
       border-radius: 12px;
@@ -164,13 +183,12 @@
       box-shadow: 0 10px 30px -12px rgba(0,0,0,.9);
       pointer-events: none;
       opacity: 0;
-      transform: translateY(6px);
       transition: opacity .2s, transform .2s;
     }
-    .toast[data-show="1"] { opacity: 1; transform: none; }
+    .toast[data-show="1"] { opacity: 1; transform: translate(-50%, 0); }
 
     @media (prefers-reduced-motion: reduce) {
-      .wrap, button, .toast { transition: none; }
+      .frame, .corner, button, .toast { transition: none; }
       .rec[data-on="1"] .dot { animation: none; }
     }
   `;
@@ -185,10 +203,12 @@
   function makeHost() {
     const host = document.createElement("div");
     host.setAttribute("data-np-magpie", "overlay");
-    // The host itself must be inert; the buttons opt back into pointer events.
-    host.style.cssText = "all:initial;position:fixed;inset:0;width:0;height:0;pointer-events:none;";
+    // The host is a zero-size, fixed frame pinned to the video's viewport box;
+    // `all:initial` shields it from any page rule. `place()` sets its
+    // top/left/width/height from the video's rectangle every frame.
+    host.style.cssText =
+      "all:initial;position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;";
     const root = host.attachShadow({ mode: "open" });
-    if (!shadowStyleInjected) shadowStyleInjected = true;
     const style = document.createElement("style");
     style.textContent = CSS;
     root.appendChild(style);
@@ -205,11 +225,17 @@
     if (live.size >= MAX_VIDEOS) return;
 
     const { host, root } = makeHost();
-    const wrap = document.createElement("div");
-    wrap.className = "wrap";
+    const frame = document.createElement("div");
+    frame.className = "frame";
     // Shown by default (one-click Download/Record), until the user tucks it away.
-    wrap.setAttribute("data-collapsed", hidden ? "1" : "0");
-    wrap.setAttribute("data-hidden", "0");
+    frame.setAttribute("data-collapsed", hidden ? "1" : "0");
+    frame.setAttribute("data-hidden", "0");
+
+    // Left corner: Record (the "Stream" button). Right corner: Download.
+    const leftCorner = document.createElement("div");
+    leftCorner.className = "corner corner--left";
+    const rightCorner = document.createElement("div");
+    rightCorner.className = "corner corner--right";
 
     const toggle = document.createElement("button");
     toggle.className = "toggle";
@@ -230,8 +256,12 @@
     rec.title = "ضبط یک‌کلیکی ویدیوی در حال پخش (استریم)";
     rec.innerHTML = REC_ICON + '<span class="label">ضبط</span>';
 
-    wrap.append(dl, rec, toggle);
-    root.appendChild(wrap);
+    // Download sits flush against the bottom-right corner; Record against the
+    // bottom-left. The tiny chevron chip rides with the Download button.
+    rightCorner.append(dl, toggle);
+    leftCorner.append(rec);
+    frame.append(leftCorner, rightCorner);
+    root.appendChild(frame);
 
     const toast = document.createElement("div");
     toast.className = "toast";
@@ -244,7 +274,7 @@
       toastTimer = setTimeout(() => toast.setAttribute("data-show", "0"), ms);
     };
 
-    const entry = { video, host, wrap, toggle, dl, rec, say, recState: null, timer: 0 };
+    const entry = { video, host, frame, toggle, dl, rec, say, recState: null, timer: 0 };
     byVideo.set(video, entry);
     live.set(video, entry);
 
@@ -253,13 +283,13 @@
       e.stopPropagation();
       // The chevron flips between two states: expand the two buttons, or tuck
       // them away into a faint chip (remembered across sites).
-      const collapsed = wrap.getAttribute("data-collapsed") === "1";
+      const collapsed = frame.getAttribute("data-collapsed") === "1";
       if (collapsed) {
-        wrap.setAttribute("data-collapsed", "0");
+        frame.setAttribute("data-collapsed", "0");
         toggle.innerHTML = CHEV("right");
         persistHidden(false);
       } else {
-        wrap.setAttribute("data-collapsed", "1");
+        frame.setAttribute("data-collapsed", "1");
         toggle.innerHTML = CHEV("left");
         persistHidden(true);
       }
@@ -278,6 +308,7 @@
     });
 
     // Track this cluster while the video is in the page.
+    place(entry);
     schedule();
   }
 
@@ -300,7 +331,14 @@
   }
 
   // -------------------------------------------------------------------------
-  // Positioning — fixed controls that follow the video's rectangle.
+  // Positioning — a fixed frame exactly covering the video's viewport box.
+  //
+  // Because the frame's corners are the video's corners, the buttons welded to
+  // `left`/`right`/`bottom` of the frame are welded to the video's corners. The
+  // host is `position: fixed` and laid over the video's `getBoundingClientRect`
+  // (viewport coordinates, so this is correct even when the page scrolls inside
+  // a nested container rather than the window). A continuous rAF loop keeps it
+  // glued while the picture moves, resizes or goes fullscreen.
   // -------------------------------------------------------------------------
 
   function place(entry) {
@@ -318,18 +356,19 @@
       r.right > 0 &&
       r.left < (window.innerWidth || 0) &&
       getComputedStyle(v).visibility !== "hidden";
-    const wrap = entry.wrap;
+    const frame = entry.frame;
     if (!visible) {
-      if (wrap.getAttribute("data-hidden") !== "1") wrap.setAttribute("data-hidden", "1");
+      if (frame.getAttribute("data-hidden") !== "1") frame.setAttribute("data-hidden", "1");
       return;
     }
-    if (wrap.getAttribute("data-hidden") !== "0") wrap.setAttribute("data-hidden", "0");
-    // Bottom-right, tucked in a little further than the very corner so it clears
-    // players' own controls.
-    const top = Math.min(Math.max(r.top + INSET, 0), Math.max(0, window.innerHeight - 40));
-    const left = Math.min(Math.max(r.right - INSET - 96, INSET), Math.max(0, window.innerWidth - 100));
-    wrap.style.top = `${Math.round(top)}px`;
-    wrap.style.left = `${Math.round(left)}px`;
+    if (frame.getAttribute("data-hidden") !== "0") frame.setAttribute("data-hidden", "0");
+    // getBoundingClientRect is exactly what a fixed frame wants: viewport
+    // coordinates. No scroll arithmetic, no containing-block surprises.
+    const host = entry.host;
+    host.style.top = `${Math.round(r.top)}px`;
+    host.style.left = `${Math.round(r.left)}px`;
+    host.style.width = `${Math.round(r.width)}px`;
+    host.style.height = `${Math.round(r.height)}px`;
   }
 
   function schedule() {
@@ -344,12 +383,12 @@
   }
 
   // The side panel follows the visible video, so the buttons do too — but a
-  // video the user scrolled past must not keep a floating chip on screen.
+  // video the user scrolled past must not keep a chip on screen.
   function paintAll() {
     for (const entry of live.values()) {
       const want = hidden ? "1" : "0";
-      if (entry.wrap.getAttribute("data-collapsed") !== want) {
-        entry.wrap.setAttribute("data-collapsed", want);
+      if (entry.frame.getAttribute("data-collapsed") !== want) {
+        entry.frame.setAttribute("data-collapsed", want);
         entry.toggle.innerHTML = want === "1" ? CHEV("left") : CHEV("right");
       }
     }

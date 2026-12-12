@@ -47,8 +47,10 @@ honest output path: nothing is re-encoded, everything is checked before it is sa
   preview. Hover previews are stitched from a few evenly spaced scenes (start, middle, end),
   so they are fast and show the whole video. A video is listed only once its preview picture
   exists.
-- **On-page one-click buttons:** a small, self-effacing Download and Record cluster floats at
-  every video's bottom-right corner (Shadow-DOM isolated) and can be faded away on one click.
+- **On-page one-click buttons:** a small, self-effacing Download and Record cluster is anchored
+  to every video's own corners — Record at the bottom-left, Download at the bottom-right — so it
+  rides the picture exactly like the Telegram GIF bridge's button (Shadow-DOM isolated), and it
+  can be faded away on one click.
   **Record** captures the element that is playing, so a protected `blob:`/MSE player — a YouTube
   video is the canonical case — can still be saved.
 
