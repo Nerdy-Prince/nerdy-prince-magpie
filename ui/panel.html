@@ -171,6 +171,15 @@
   <template id="tpl-item">
     <li class="item" data-kind>
       <div class="item__thumb" data-thumb>
+        <!-- The living preview fills the very box the still sits in: hovering the
+             row turns the picture into the video, and leaving turns it back. -->
+        <div class="peek" data-peek tabindex="0" role="button"
+             aria-label="پیش‌نمایش این ویدیو">
+          <img class="peek__poster" data-peek-poster alt="">
+          <span class="peek__idle" aria-hidden="true">
+            <svg viewBox="0 0 12 12" focusable="false"><path d="M4.4 3.1 9 6l-4.6 2.9z"></path></svg>
+          </span>
+        </div>
         <span class="item__kind" data-badge></span>
         <span class="item__res num" data-res></span>
         <span class="item__proto" data-proto dir="ltr"></span>
@@ -184,18 +193,6 @@
 
       <div class="item__actions">
         <select class="variant" aria-label="انتخاب کیفیت" hidden></select>
-
-        <div class="peek-slot" data-peek-slot>
-          <!-- No title attribute: a hover tooltip would print text on top of the
-               very window it describes. The accessible name stays on aria-label. -->
-          <div class="peek" data-peek tabindex="0" role="button"
-               aria-label="پیش‌نمایش سریع این ویدیو">
-            <img class="peek__poster" data-peek-poster alt="">
-            <span class="peek__idle" aria-hidden="true">
-              <svg viewBox="0 0 12 12" focusable="false"><path d="M4.4 3.1 9 6l-4.6 2.9z"></path></svg>
-            </span>
-          </div>
-        </div>
 
         <button class="btn btn--icon preview-btn" type="button" title="پیش‌نمایش در صفحهٔ بزرگ" aria-label="پیش‌نمایش در صفحهٔ بزرگ">
           <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">

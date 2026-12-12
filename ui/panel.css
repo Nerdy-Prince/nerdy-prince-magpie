@@ -619,8 +619,8 @@ body.is-scanning .scan-pip {
 
 .item__thumb {
   position: relative;
-  width: 78px;
-  height: 52px;
+  width: 124px;
+  height: 74px;
   flex: none;
   border-radius: var(--radius-sm);
   display: grid;
@@ -636,27 +636,97 @@ body.is-scanning .scan-pip {
   inset: 0;
   background: var(--aurora);
   opacity: 0.14;
+  pointer-events: none;
 }
 
-/* The still frame that shows what a video IS before it is hovered. It sits
-   under the kind/proto badges (which stay readable over it) and fades in once
-   the real frame has decoded. */
-.item__thumb-img {
+/* The living preview fills the whole thumb box: it rests on the still picture,
+   and turns into the playing video on hover — the picture itself comes alive.
+   The peek is the element that is measured and clipped, so the badges stay on
+   top of it. */
+.peek {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-deep) 70%, transparent);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  color: var(--text-muted);
+  overflow: hidden;
+}
+
+/* The still picture the box rests on — the row's own frame — so a hover shows
+   what the video IS before it starts playing. */
+.peek__poster {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  z-index: 0;
-  opacity: 0;
-  animation: thumb-in var(--dur-base) var(--ease-out) forwards;
+  background: #000;
 }
 
-/* The working video, mounted in the thumb while the frame is decoded. It must
-   be genuinely rendered (Chrome will not decode a hidden video) and must not
-   intercept any pointer. */
-/* A working video for frame grabs. It must be genuinely rendered for Chrome to
-   decode it; it is parked out of the way rather than hidden. */
+.peek.has-poster .peek__idle {
+  background: color-mix(in srgb, var(--bg-deep) 30%, transparent);
+}
+
+.peek:hover,
+.peek:focus-visible {
+  color: var(--accent-text);
+}
+
+.peek[aria-disabled="true"] {
+  cursor: default;
+  pointer-events: none;
+}
+
+.peek__idle {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--bg-deep) 55%, transparent);
+  border: var(--border-w) solid color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent-text);
+  pointer-events: none;
+}
+
+.peek__idle svg {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+  margin-inline-start: 1px;
+}
+
+/* The living video fills the very box the still sat in. */
+.peek__video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #000;
+  border-radius: inherit;
+  display: block;
+}
+
+.peek.is-live .peek__idle,
+.peek.is-playing .peek__idle {
+  opacity: 0;
+}
+
+/* The open preview is the same box, just with its accent lit — it grows a few
+   pixels past the still so the switch reads as the picture coming alive, never
+   as a separate window. */
+.peek.is-live {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent), var(--glow-accent);
+}
+
+/* The still frame the row shows while its box is the plain thumbnail (the peek
+   is mounted inside the box, so no separate image is needed). */
 .capture-video {
   position: fixed;
   left: 0;
@@ -667,6 +737,7 @@ body.is-scanning .scan-pip {
   pointer-events: none;
   z-index: -1;
 }
+
 .item__thumb.has-thumb::after {
   opacity: 0.34;
   z-index: 1;
@@ -762,118 +833,8 @@ body.is-scanning .scan-pip {
   display: none;
 }
 
-/* --- peek tile: the little living preview next to the download button --- */
-
-.peek-slot {
-  position: relative;
-  flex: none;
-  /* The slot keeps the chip's size even while the tile inside it is the open
-     window. The tile is `position: fixed` when live, so it contributes no
-     layout box — without this the slot collapses to 0x0, the action strip
-     reflows, and the whole row visibly jumps the moment a preview opens. */
-  width: 40px;
-  height: 40px;
-}
-
-.peek {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-sm);
-  border: var(--border-w) solid var(--line);
-  background: color-mix(in srgb, var(--bg-deep) 70%, transparent);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  color: var(--text-muted);
-  position: relative;
-  overflow: hidden;
-  transition: border-color var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out);
-}
-
-/* The still picture the tile rests on — the row's own frame — so a hover shows
-   what the video IS before it starts playing. */
-.peek__poster {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  background: #000;
-  border-radius: inherit;
-}
-
-.peek.has-poster .peek__idle {
-  background: color-mix(in srgb, var(--bg-deep) 35%, transparent);
-}
-
-.peek:hover,
-.peek:focus-visible {
-  border-color: var(--accent);
-  color: var(--accent-text);
-}
-
-.peek[aria-disabled="true"] {
-  opacity: 0.35;
-  cursor: default;
-  pointer-events: none;
-}
-
-.peek__idle svg {
-  width: 13px;
-  height: 13px;
-  fill: currentColor;
-}
-
-/* The tile is a single 40×40 chip while idle; the video fills it when live. */
-.peek__video {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  background: #000;
-  border-radius: inherit;
-}
-
-.peek.is-live .peek__idle {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  color: var(--accent-2);
-  background: color-mix(in srgb, var(--bg-deep) 60%, transparent);
-  pointer-events: none;
-}
-
-.peek.is-playing .peek__idle {
-  opacity: 0;
-}
-
-/* The floating peek window. JS adds `.is-live` and writes fixed coordinates. */
-.peek.is-live {
-  position: fixed;
-  z-index: 40;
-  width: auto;
-  height: auto;
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  background: var(--bg-deep);
-  box-shadow: var(--shadow-3);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  display: block;
-  cursor: default;
-}
-
-/* The living video fills the open window; a touch of rounded corner and shadow
-   make it read as its own small screen rather than part of the row. */
-.peek video,
-.peek__video {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  background: #000;
-}
+/* --- the row's living preview lives inside `.item__thumb` (see the thumb
+   section above): it is not a floating window and has no separate slot. --- */
 
 /* --- empty states --- */
 

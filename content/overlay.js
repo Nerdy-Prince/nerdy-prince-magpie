@@ -384,13 +384,24 @@
   // One-click Record (capture the playing element)
   // -------------------------------------------------------------------------
 
-  function pickMime() {
-    const opts = [
-      "video/webm;codecs=vp9,opus",
-      "video/webm;codecs=vp8,opus",
-      "video/webm",
-      "video/mp4",
-    ];
+  function pickMime(hasAudio) {
+    // A codec string that names an audio codec when the captured stream has no
+    // audio track makes MediaRecorder refuse to start (or error immediately).
+    // A YouTube element, for instance, exposes video only. So the mime is chosen
+    // from the tracks that actually exist.
+    const opts = hasAudio
+      ? [
+          "video/webm;codecs=vp9,opus",
+          "video/webm;codecs=vp8,opus",
+          "video/webm",
+          "video/mp4",
+        ]
+      : [
+          "video/webm;codecs=vp9",
+          "video/webm;codecs=vp8",
+          "video/webm",
+          "video/mp4",
+        ];
     for (const mime of opts) {
       try {
         if (window.MediaRecorder && MediaRecorder.isTypeSupported(mime)) return mime;
@@ -450,8 +461,9 @@
       entry.say("تصویری برای ضبط یافت نشد");
       return;
     }
+    const hasAudio = !!(stream.getAudioTracks && stream.getAudioTracks().length);
 
-    const mime = pickMime();
+    const mime = pickMime(hasAudio);
     const open = await send({
       type: "CAPTURE_START",
       pageUrl: location.href,
@@ -500,7 +512,13 @@
         await send({ type: "CAPTURE_CHUNK", jobId: state.jobId, data: b64 }, 30000);
       });
     };
-    recorder.onerror = () => entry.say("ضبط با خطا متوقف شد");
+    recorder.onerror = (event) => {
+      const why = (event && event.error && event.error.name) || "";
+      entry.say(why ? `ضبط با خطا متوقف شد (${why})` : "ضبط با خطا متوقف شد");
+      // A recorder that errored cannot produce a file: close the sink so the job
+      // does not sit open forever.
+      void stopRecord(entry, "error");
+    };
 
     try {
       recorder.start(2000);

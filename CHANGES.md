@@ -3,6 +3,45 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.4.1 — 2026-12-12 — One video is one row; the preview lives in the row
+
+A debug pass driven by real-browser tests (Chrome for Testing) found that 3.4.0
+had broken as much as it fixed. This release corrects it, verified end to end.
+
+### Fixed
+- **The Record button errored and never saved.** A capture skips the VERIFYING
+  step, but the job state machine only allowed `downloading -> verifying ->
+  finalizing`, so `downloading -> finalizing` was refused and the job stuck on
+  `downloading` with its bytes on disk and no file. The transition is now legal;
+  a capture is verified end to end in a real browser and lands as a saved webm.
+- **A capture of a video-only element refused to start.** The chosen MIME always
+  named an audio codec (`vp9,opus`), which `MediaRecorder` rejects when the
+  captured stream has no audio track. The codecs are now picked from the tracks
+  that actually exist, and a recorder error cleans its job up instead of leaving
+  it open.
+- **One video showed up as two rows: “the video” and “the audio”.** A split-audio
+  HLS master lists a video playlist and a demuxed audio rendition, and both
+  became rows. The master's children are now suppressed once the master is
+  resolved, so the video shows as a single entry. The same is done for the
+  YouTube/googlevideo shape, where the video and the audio are two plain files
+  sharing one media id: an audio-only file is hidden when a video with the same
+  id is present.
+- **The one-click Download grabbed a random audio stream.** For a `blob:` player
+  the downloader picks the real stream from what the tab fetched; it now never
+  picks a bare audio track (an `.m4a`/`.aac`/`.mp3`, an audio-only rendition, or
+  an `audio/*` response such as googlevideo's), and it prefers a master playlist
+  over a child piece.
+- **Rows appeared with an empty thumbnail.** A row whose preview gate opened
+  before its thumbnail was painted kept a blank box; the picture is now applied
+  the moment it is known.
+
+### Changed
+- **The primary preview now plays IN the row's own picture.** Hovering a row no
+  longer opens a separate floating window beside it: the row's thumbnail turns
+  into the moving video right where the eye is, and leaving the row turns it back
+  into the still. The picture is larger (124×74) so the motion is worth watching.
+- Clicking the living preview opens the full screening room for a proper watch.
+
 ## 3.4.0 — 2026-12-11 — On-page one-click buttons, fast previews, preview-gated rows
 
 The user asked for the video list to show only videos that have a working

@@ -15,7 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import { createJob, transition, canTransition, STATE, ERROR, isExpiredUrlError } from "./core/job.mjs";
-import { classify, KIND, MEDIA_EXT_PATTERN, HLS_EXTENSIONS, DASH_EXTENSIONS, DIRECT_EXTENSIONS } from "./core/classify.mjs";
+import { classify, KIND, MEDIA_EXT_PATTERN, HLS_EXTENSIONS, DASH_EXTENSIONS, DIRECT_EXTENSIONS, extOf, isAudioOnlyExt } from "./core/classify.mjs";
 import { sanitizeSubfolder } from "./core/name.mjs";
 
 const OFFSCREEN_PATH = "offscreen/offscreen.html";
@@ -241,6 +241,14 @@ function broadcast(message) {
 /** Coercions shared by the overlay/capture helpers, mirroring the panel's. */
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const str = (v) => (typeof v === "string" ? v : "");
+
+/**
+ * HLS master playlist URLs the overlay has resolved. A master is the whole
+ * video (it carries the audio); its children — a demuxed audio rendition, a
+ * single video variant — are only pieces. Knowing which URLs are masters lets
+ * the one-click download rank the whole video above a piece of it.
+ */
+const masterishUrls = new Set();
 
 // ---------------------------------------------------------------------------
 // Scan results, per tab (session storage)
@@ -1072,14 +1080,36 @@ async function overlayDownload(senderTab, msg, frameId) {
   // blob: (MSE): resolve the real stream webRequest already saw for this tab.
   const scan = await readScan(tabId);
   const candidates = (scan.items || []).filter(
-    (i) => i && !i.placeholder && i.url && !/^blob:/i.test(i.url) && i.kind !== "unresolved"
+    (i) =>
+      i &&
+      !i.placeholder &&
+      i.url &&
+      !/^blob:/i.test(i.url) &&
+      i.kind !== "unresolved" &&
+      // Never grab a bare audio track: a separate `.m4a`/`.aac`/`.mp3` file, an
+      // audio-only HLS rendition, or — the YouTube/`googlevideo` shape — a
+      // stream whose Content-Type is `audio/…` with no extension to key on. The
+      // user asked to download the VIDEO; landing "a completely random sound" is
+      // exactly this mistake.
+      !i.audioOnly &&
+      !isAudioOnlyExt(extOf(i.url)) &&
+      !/^audio\//i.test(String(i.contentType || i.mime || ""))
   );
   if (!candidates.length) {
     return { ok: false, error: "این ویدیو از استریم محافظت‌شده می‌آید؛ برای ذخیره از دکمهٔ «ضبط» استفاده کن" };
   }
-  // Freshest first, preferring HLS/DASH playlists, then a real video file.
+  // Prefer a playlist (HLS/DASH) over a bare file, and among playlists prefer a
+  // MASTER — the whole video — over a child media playlist, which is only one
+  // piece (a demuxed audio track or a single video variant). The audio track is
+  // already excluded above, so this simply keeps the whole video when both a
+  // master and its children are present in the scan.
+  const rank = (i) => {
+    if (i.kind === KIND.HLS) return masterishUrls.has(i.url) ? 0 : 1;
+    if (i.kind === KIND.DASH) return 2;
+    if (i.kind === KIND.DIRECT) return 3;
+    return 4;
+  };
   candidates.sort((a, b) => {
-    const rank = (i) => (i.kind === KIND.HLS ? 0 : i.kind === KIND.DASH ? 1 : i.kind === KIND.DIRECT ? 2 : 3);
     const d = rank(a) - rank(b);
     if (d) return d;
     return (b.discoveredAt || 0) - (a.discoveredAt || 0);
@@ -1872,7 +1902,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // ---- variant listing, resolved in the offscreen document --------------
     case "LIST_VARIANTS": {
       sendToOffscreen({ type: "OFFSCREEN_LIST_VARIANTS", url: msg.url }).then(
-        (r) => reply(r || { ok: false, error: "no response" }),
+        (r) => {
+          // A master is the whole video; remember it so a one-click download of a
+          // blob: player ranks the master above any child piece it saw.
+          if (r && r.ok && r.type === "master" && typeof msg.url === "string") masterishUrls.add(msg.url);
+          reply(r || { ok: false, error: "no response" });
+        },
         (e) => reply({ ok: false, error: String(e) })
       );
       return true;

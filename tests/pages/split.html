@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Split-audio HLS (one video, two playlists)</title></head>
+<body style="font:14px sans-serif;background:#111;color:#ddd">
+  <h1>hls.js split-audio player</h1>
+  <p>
+    The master lists a video playlist and a demuxed audio rendition. A correct
+    extension must show THIS as ONE video, never as “video” + “audio”.
+  </p>
+  <video id="v" controls width="480"></video>
+  <script src="/lib-hls"></script>
+  <script>
+    (function () {
+      const v = document.getElementById('v');
+      const src = '/hls_split/master.m3u8';
+      if (window.Hls && window.Hls.isSupported()) {
+        const hls = new window.Hls();
+        hls.loadSource(src);
+        hls.attachMedia(v);
+        window.__splitLoad = () => { v.play().catch(() => {}); };
+      } else {
+        v.src = src;
+        window.__splitLoad = () => { v.play().catch(() => {}); };
+      }
+      // Report the real master fetch so webRequest sees it, like hls.js would.
+      fetch(src, { cache: 'no-store' }).catch(() => {});
+    })();
+  </script>
+</body>
+</html>

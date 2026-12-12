@@ -308,6 +308,19 @@ test("illegal transitions are refused rather than stored", () => {
   assert.equal(canTransition(STATE.DONE, STATE.DOWNLOADING), false);
 });
 
+test("a capture job may go straight from downloading to finalizing", () => {
+  // A page-side capture (the on-page Record button) has no segment list to
+  // verify, so it skips VERIFYING. Refusing `downloading -> finalizing` left such
+  // a job stuck on `downloading` with its bytes on disk and no file saved.
+  let j = createJob({ itemId: "c1", kind: "capture" });
+  j = transition(j, STATE.RESOLVING);
+  j = transition(j, STATE.DOWNLOADING);
+  assert.equal(canTransition(STATE.DOWNLOADING, STATE.FINALIZING), true);
+  j = transition(j, STATE.FINALIZING);
+  j = transition(j, STATE.DONE);
+  assert.equal(j.state, STATE.DONE);
+});
+
 test("interrupted jobs can resume from where they stopped", () => {
   let j = createJob({ itemId: "i1" });
   j = transition(j, STATE.RESOLVING);

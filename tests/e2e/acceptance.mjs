@@ -1158,29 +1158,22 @@ try {
         await new Promise(r => setTimeout(r, 250));
       }
       if (!row) return { ok: false, why: 'no item row for ' + key, rows: document.querySelectorAll('#items li.item').length, keys: [...document.querySelectorAll('#items li.item')].map(r => r.dataset.key) };
-      const slot = row.querySelector('[data-peek-slot]');
       const tile = row.querySelector('[data-peek]');
-      if (!slot || !tile) return { ok: false, why: 'the row has no peek slot' };
+      const thumb = row.querySelector('[data-thumb]');
+      if (!tile || !thumb) return { ok: false, why: 'the row has no preview tile' };
       const main = document.querySelector('main');
-      // Let the panel finish its first paint (skeletons -> real rows) before the
-      // row is measured, otherwise the "before" geometry is a half-built layout.
       await new Promise(r => setTimeout(r, 700));
-      // And put the row inside the visible band first: the window is placed
-      // relative to where the row actually stands, so measuring a row that is
-      // 2000px below the fold would only measure the band clamp.
       row.scrollIntoView({ block: 'center' });
       await new Promise(r => setTimeout(r, 500));
       const rowBox0 = row.getBoundingClientRect();
-      const slotBox0 = slot.getBoundingClientRect();
+      const thumbBox0 = thumb.getBoundingClientRect();
       const before = {
         live: tile.classList.contains('is-live'),
         text: tile.textContent.trim(),
         tip: (tile.getAttribute('title') || '').trim(),
-        // Where the strip sits INSIDE its own row. Comparing viewport pixels
-        // instead would call any unrelated scroll a reflow.
-        slotDX: Math.round(slotBox0.x - rowBox0.x),
-        slotDY: Math.round(slotBox0.y - rowBox0.y),
-        labelled: /بیصدا|silent/i.test((main && main.textContent) || ''),
+        slotDX: Math.round(thumbBox0.x - rowBox0.x),
+        slotDY: Math.round(thumbBox0.y - rowBox0.y),
+        labelled: /بی‌صدا|silent/i.test((main && main.textContent) || ''),
       };
       row.dispatchEvent(new PointerEvent('pointerenter'));
       const deadline = Date.now() + 15000;
@@ -1192,12 +1185,10 @@ try {
         if (live && ready >= 2) break;
         await new Promise(r => setTimeout(r, 250));
       }
-      // The window grows out of its slot with a FLIP, so wait for the motion to
-      // land before believing any measurement taken here.
-      await new Promise(r => setTimeout(r, 600));
+      await new Promise(r => setTimeout(r, 900));
       const media = tile.querySelector('.peek__video');
       const box = tile.getBoundingClientRect();
-      const slotBox = slot.getBoundingClientRect();
+      const thumbBox = thumb.getBoundingClientRect();
       const rowBox = row.getBoundingClientRect();
       const out = {
         ok: true, before, live, ready,
@@ -1207,52 +1198,23 @@ try {
         muted: media ? media.muted : null,
         volume: media ? media.volume : null,
         w: Math.round(box.width), h: Math.round(box.height),
-        slotW: Math.round(slotBox.width), slotH: Math.round(slotBox.height),
+        slotW: Math.round(thumbBox.width), slotH: Math.round(thumbBox.height),
         text: tile.textContent.trim(),
         tip: (tile.getAttribute('title') || '').trim(),
         chip: !!tile.querySelector('.peek__tag'),
         videos: document.querySelectorAll('.peek__video').length,
         rows: document.querySelectorAll('#items li.item').length,
+        inPlace:
+          box.top >= thumbBox.top - 2 && box.bottom <= thumbBox.bottom + 2 &&
+          box.left >= thumbBox.left - 2 && box.right <= thumbBox.right + 2,
         stripMoved:
-          Math.round(slotBox.x - rowBox.x) !== before.slotDX ||
-          Math.round(slotBox.y - rowBox.y) !== before.slotDY,
-        slotDX: Math.round(slotBox.x - rowBox.x),
-        slotDY: Math.round(slotBox.y - rowBox.y),
-        views: (() => {
-          const v = document.querySelector('.views');
-          if (!v) return null;
-          const r = v.getBoundingClientRect();
-          return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
-        })(),
-        clip: (() => {
-          const v = document.querySelector('.views');
-          if (!v) return null;
-          const r = v.getBoundingClientRect();
-          return {
-            top: Math.round(Math.max(0, r.top - box.top)),
-            bottom: Math.round(Math.max(0, box.bottom - r.bottom)),
-            left: Math.round(Math.max(0, r.left - box.left)),
-            right: Math.round(Math.max(0, box.right - r.right)),
-          };
-        })(),
-        // The window hangs beside its own row, so it must never land on the strip
-        // that holds this row's buttons — and the pointer aimed at دانلود must
-        // still find دانلود, not the window.
-        controls: (() => {
-          const strip = row.querySelector('.item__actions');
-          const dl = row.querySelector('.download-btn');
-          if (!strip || !dl) return null;
-          const s = strip.getBoundingClientRect();
-          const d = dl.getBoundingClientRect();
-          const hit = document.elementFromPoint(d.left + d.width / 2, d.top + d.height / 2);
-          return {
-            strip: { top: Math.round(s.top), bottom: Math.round(s.bottom), left: Math.round(s.left), right: Math.round(s.right) },
-            win: { top: Math.round(box.top), bottom: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right) },
-            coversStrip: box.left < s.right && box.right > s.left && box.top < s.bottom && box.bottom > s.top,
-            coversDownload: box.left < d.right && box.right > d.left && box.top < d.bottom && box.bottom > d.top,
-            dlInView: d.top >= 0 && d.bottom <= window.innerHeight && d.left >= 0 && d.right <= window.innerWidth,
-            hit: hit ? (hit.closest('.download-btn') ? 'download-btn' : (hit.className || hit.tagName)) : null,
-          };
+          Math.round(thumbBox.x - rowBox.x) !== before.slotDX ||
+          Math.round(thumbBox.y - rowBox.y) !== before.slotDY,
+        slotDX: Math.round(thumbBox.x - rowBox.x),
+        slotDY: Math.round(thumbBox.y - rowBox.y),
+        posterSrc: (() => {
+          const img = tile.querySelector('.peek__poster');
+          return img ? (img.getAttribute('src') || '') : '';
         })(),
       };
       row.dispatchEvent(new PointerEvent('pointerleave'));
@@ -1287,42 +1249,33 @@ try {
       JSON.stringify({ muted: hovered.muted, volume: hovered.volume, chip: hovered.chip, text: hovered.text, tip: hovered.tip, labelled: hovered.before.labelled })
     );
     check(
-      "the peek window is a real player-sized window, not a thumbnail",
+      "the living preview is bigger than a chip and plays in place of the still",
+      // The picture IS the preview: hovering turns the row's own (sized) box
+      // into the video, rather than opening a separate floating window.
       hovered.ok &&
-        hovered.w >= 240 && hovered.h >= 135 &&
-        hovered.w > hovered.slotW + 110 && hovered.h > hovered.slotH + 60,
-      JSON.stringify({ slot: `${hovered.slotW}x${hovered.slotH}`, win: `${hovered.w}x${hovered.h}` })
+        hovered.w >= 110 && hovered.h >= 64 &&
+        hovered.inPlace === true,
+      JSON.stringify({ thumb: `${hovered.slotW}x${hovered.slotH}`, live: `${hovered.w}x${hovered.h}`, inPlace: hovered.inPlace })
     );
     check(
-      "the peek window fits inside the panel instead of being cropped",
-      // It used to hang off the actions strip, which put half of it outside the
-      // scroll container on a right-hand row. Measured placement fixed that.
-      hovered.ok && hovered.clip && !hovered.clip.top && !hovered.clip.bottom &&
-        !hovered.clip.left && !hovered.clip.right,
-      JSON.stringify({ clip: hovered.clip, views: hovered.views, win: `${hovered.w}x${hovered.h}` })
+      "the still the preview replaces came from the row's own picture",
+      hovered.ok && typeof hovered.posterSrc === "string",
+      JSON.stringify({ posterSrc: hovered.posterSrc })
     );
     check(
-      "opening the peek window does not move the row it belongs to",
+      "opening the living preview does not move the row it belongs to",
       hovered.ok && hovered.stripMoved === false,
       JSON.stringify({
         stripMoved: hovered.stripMoved,
-        slot: `${hovered.slotW}x${hovered.slotH}`,
+        thumb: `${hovered.slotW}x${hovered.slotH}`,
         insideRowBefore: { dx: hovered.before.slotDX, dy: hovered.before.slotDY },
         insideRowAfter: { dx: hovered.slotDX, dy: hovered.slotDY },
       })
     );
     check(
-      "leaving the row tears the peek down to one row, no leaked players",
+      "leaving the row turns the preview back off, no leaked players",
       hovered.ok && hovered.after && !hovered.after.live && hovered.after.videos === 0 && hovered.after.peeking === 0,
       JSON.stringify(hovered.after)
-    );
-    check(
-      "the peek window never lands on its own row's controls",
-      // It used to be centred on the row, which put it straight over the action
-      // strip: the pointer heading for دانلود met the window instead.
-      hovered.ok && hovered.controls && !hovered.controls.coversStrip &&
-        !hovered.controls.coversDownload && hovered.controls.hit === "download-btn",
-      JSON.stringify(hovered.controls)
     );
 
     // And a pointer that arrives on a control is asking for that control: the

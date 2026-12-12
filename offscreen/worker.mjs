@@ -140,6 +140,14 @@ async function listVariants(url) {
         codecs: v.codecs || "",
         name: v.name || "",
       })),
+      // The alternate renditions this master groups (a demuxed audio track, an
+      // alternate angle). They are CHILDREN of this master — the player fetches
+      // them while it plays — so they must never become rows of their own; the
+      // panel hides any row whose URL is one of these, which is what stops one
+      // video from appearing as "the video" and "the audio" separately.
+      renditions: (parsed.renditions || [])
+        .filter((r) => r && r.uri)
+        .map((r) => ({ type: r.type || r.kind || "", uri: r.uri, name: r.name || "" })),
       best,
       drm: drm.length ? [...new Set(drm)].join("; ") : null,
       isLive,

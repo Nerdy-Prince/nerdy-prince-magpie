@@ -69,19 +69,7 @@ const MONTAGE_SCENES = 4;
  *  reveals it anyway if no frame could be produced, so a downloadable video is
  *  never hidden forever. */
 const PREVIEW_GATE_MS = 12000;
-/** The open peek window is measured into the panel, never hung off the actions
- *  strip: at 360px wide a strip-anchored window hung more than half of itself
- *  outside the scroller, so the user saw a sliver. These bound the measurement.
- *  It is a small, self-contained card — a touch larger than the row's own
- *  picture, not a full-bleed pane. */
-const PEEK_WIN_MAX_W = 236;
-const PEEK_WIN_MIN_W = 188;
-/** Breathing room between the window and the edge of the scroller. */
-const PEEK_WIN_INSET = 10;
-/** Breathing room between the window and the action strip of its own row. The
- *  window is taller than a row, so it is never centred on one: it lands clear
- *  of the strip, and the buttons the pointer is heading for stay visible. */
-const PEEK_WIN_GAP = 8;
+/** The peek is the row's own thumbnail; closing clears the CSS classes only. */
 /** Coalesce bursts of job broadcasts into one paint. */
 const JOBS_REFRESH_MS = 120;
 /** Upper bound on how long a storage-driven repaint may wait for a frame. */
@@ -308,10 +296,6 @@ const peek = {
   /** True once a frame has actually started. */
   playing: false,
   ctrl: null,
-  /** The token whose filmstrip was already built, so it is never rebuilt. */
-  stripToken: -1,
-  /** Filmstrip bundles awaiting revocation when the window closes. */
-  stripFrames: [],
 };
 
 /** The screening room. */
@@ -500,14 +484,79 @@ function visibleItem(item) {
   if (!item || typeof item !== "object") return false;
   // A `blob:` MSE player is never a row: it has no address, so no Preview and
   // no Download. It stays in the scan (so the real URL replaces it the moment
-  // the page fetches it) but it never reaches the list.
+  // the page fetches it)) but it never reaches the list.
   if (item.placeholder) return false;
   if (!str(item.url)) return false;
+  // A playlist that is a CHILD of a master already listed (a demuxed audio
+  // rendition, an alternate video variant) is never its own row: the master is
+  // the video, and listing its parts separately is the "one video shows up as
+  // two" bug. `applyVariants` fills this set as it learns a master's children.
+  if (childPlaylistUrls.has(item.url)) return false;
   // An address we could not classify is shown only when it carries a DRM
   // verdict, where the row's whole job is to explain the refusal; an
   // extension-less or unrecognised URL is otherwise noise.
   if (item.kind === "unresolved") return !!item.drm;
   return true;
+}
+
+/**
+ * HLS master playlists whose children have already been suppressed once, and the
+ * child URLs themselves. A master is only ever resolved once, so the extra
+ * request this costs is bounded by the number of masters on the page.
+ */
+const suppressedMasters = new Set();
+const childPlaylistUrls = new Set();
+
+/**
+ * A "media group" key for a direct file: the page's own id for the video, taken
+ * from a query parameter that names it (`id`, `v`, `video`, `videoId`, ...).
+ *
+ * YouTube and every googlevideo-shaped player publish the SAME video as two
+ * separate files — a video-only stream and an audio-only stream whose URLs
+ * differ only in `mime=` but share `id=<videoId>`. Listing both is the "one
+ * video shows up as two" bug; this key is what lets the panel pair them and show
+ * only the video. It is deliberately conservative: a key is only produced when a
+ * long, opaque-looking value is present, so two unrelated files are never merged
+ * on a coincidental `?v=1`.
+ */
+const GROUP_ID_PARAMS = ["id", "v", "video", "videoid", "video_id", "mediaid", "media_id", "clip", "clipid"];
+function mediaGroupKey(url) {
+  try {
+    const u = new URL(url, "https://local.invalid/");
+    for (const name of GROUP_ID_PARAMS) {
+      const value = u.searchParams.get(name);
+      if (value && value.length >= 8 && /^[A-Za-z0-9_-]+$/.test(value)) {
+        return `${u.hostname.replace(/^www\./i, "")}|${name}|${value}`;
+      }
+    }
+  } catch (e) {
+    /* not a URL */
+  }
+  return "";
+}
+
+/**
+ * Audio-only items that duplicate a video the list already has. Computed on
+ * every render from the current scan: an audio-only direct file is hidden when a
+ * non-audio item shares its media-group key. This is the YouTube/googlevideo
+ * shape, where the video and the audio are two files of one video.
+ */
+function duplicatedAudioKeys() {
+  const videoKeys = new Map(); // groupKey -> item
+  for (const item of scanItems) {
+    if (!visibleItem(item)) continue;
+    if (item.audioOnly || kindOf(item) === "audio") continue;
+    const key = mediaGroupKey(item.url);
+    if (key && !videoKeys.has(key)) videoKeys.set(key, item);
+  }
+  const out = new Set();
+  for (const item of scanItems) {
+    if (!visibleItem(item)) continue;
+    if (!(item.audioOnly || kindOf(item) === "audio")) continue;
+    const key = mediaGroupKey(item.url);
+    if (key && videoKeys.has(key)) out.add(itemKey(item));
+  }
+  return out;
 }
 
 function itemKey(item) {
@@ -625,18 +674,7 @@ function createItemRow(key) {
   li.dataset.key = key;
 
   const actions = li.querySelector(".item__actions");
-  const peekSlot = li.querySelector("[data-peek-slot]");
   const downloadBtn = li.querySelector(".download-btn");
-  const liveBtn = li.querySelector(".live-btn");
-  // The slot belongs beside the download button. `.download-btn` carries
-  // `margin-inline-start: auto`, so it and everything after it travel together
-  // to the inline end of the strip — dropping the slot between Download and
-  // Record keeps the preview welded to Download in both RTL and LTR.
-  if (peekSlot && actions) {
-    if (liveBtn && liveBtn.parentNode === actions) actions.insertBefore(peekSlot, liveBtn);
-    else if (downloadBtn && downloadBtn.parentNode === actions) actions.insertBefore(peekSlot, downloadBtn.nextSibling);
-    else actions.appendChild(peekSlot);
-  }
 
   const row = {
     key,
@@ -653,7 +691,6 @@ function createItemRow(key) {
       actions,
       variant: li.querySelector(".variant"),
       peek: li.querySelector("[data-peek]"),
-      peekSlot,
       idle: li.querySelector(".peek__idle"),
       poster: li.querySelector("[data-peek-poster]"),
       previewBtn: li.querySelector(".preview-btn"),
@@ -757,15 +794,10 @@ function bindListEvents() {
     const r = rowOf(event);
     if (!r) return;
     if (peekTileOf(event)) {
-      // A click on the living tile does not leave the list: it tells the SAME
-      // little window to stop showing the short montage and play the whole
-      // video, continuously, right where the eye already is.
-      if (peek.row === r && !peek.full) {
-        peek.full = true;
-        peekRestart();
-      } else {
-        openPreviewFor(r);
-      }
+      // Clicking the living picture opens the full screening room: the small
+      // in-place preview is for "is this the right one?", the room is for
+      // watching it properly.
+      openPreviewFor(r);
       return;
     }
     onItemAction(r, event);
@@ -964,8 +996,6 @@ function renderItemActions(row) {
     const offer = row.live && kindOf(item) === "hls" && !drm;
     setHidden(live, !offer);
   }
-
-  if (row.refs.peek) setAttr(row.refs.peek, "aria-disabled", peekSource(row) ? "false" : "true");
 }
 
 function onItemAction(row, event) {
@@ -1129,6 +1159,27 @@ function applyVariants(row, res) {
   const select = row.refs.variant;
   if (select) select.removeAttribute("aria-busy");
 
+  // This master lists the playlists it is made of: its video variants and its
+  // alternate (audio) renditions. Those are CHILDREN, not videos, so record them
+  // as suppressed and repaint — that is what collapses "the video" and "the
+  // audio" back into the single row the master already is.
+  if (res.type === "master" && !suppressedMasters.has(item.url)) {
+    suppressedMasters.add(item.url);
+    let added = false;
+    for (const v of Array.isArray(res.variants) ? res.variants : []) {
+      if (v && v.uri && v.uri !== item.url) {
+        childPlaylistUrls.add(v.uri);
+        added = true;
+      }
+    }
+    for (const r of Array.isArray(res.renditions) ? res.renditions : []) {
+      if (r && r.uri && r.uri !== item.url) {
+        childPlaylistUrls.add(r.uri);
+        added = true;
+      }
+    }
+    if (added) paintItemsSoon();
+  }
   if (res.drm) {
     row.drmActive = true;
     if (!item.drm) item.drm = { code: "DRM", reason: res.drm, message: STR.drmBlocked };
@@ -1295,12 +1346,16 @@ function queueThumb(item) {
   const entry = previewEntry(key);
   // A page poster is free and already correct.
   if (item.poster && !entry.poster) setPreviewPoster(item, item.poster);
+  // The row may have just been created (its gate released before it existed), so
+  // paint whatever picture is already known onto it now. Missing this left a
+  // revealed row with an empty frame.
+  const row = itemRows.get(key);
+  if (row && row.item === item && entry.poster) paintThumb(row, entry.poster);
   if (entry.ready || revealedKeys.has(key)) {
     entry.ready = true;
     return;
   }
   if (prepStates.has(key)) return; // already queued or grabbing
-  const kind = kindOf(item);
   // Nothing to wait for: a row that can never show a frame is never gated.
   if (!needsPreviewGate(item)) {
     previewReady(item);
@@ -1572,12 +1627,18 @@ function renderItems() {
   // no DOM to observe, so its frame grab is what lets it appear at all.
   for (const item of scanItems) if (visibleItem(item)) queueThumb(item);
 
+  // An audio-only file that is one half of a video the page also published
+  // (the YouTube shape) is not its own row: it is hidden so the video shows as a
+  // single entry with sound.
+  const dupAudio = duplicatedAudioKeys();
+
   // Dead URLs sink to the bottom: they are still shown (so the row does not
   // blink away mid-page), but they no longer sit among the usable sources.
   // Rows are gated on their preview: an item is deliberately listable (has an
   // address) but is not DRAWN until its preview image exists — see previewReady.
   const list = scanItems
     .filter(visibleItem)
+    .filter((item) => !dupAudio.has(itemKey(item)))
     .filter(visibleReady)
     .sort((a, b) => goneRank(a) - goneRank(b));
   const keep = new Set();
@@ -1698,177 +1759,23 @@ function peekSource(row) {
   return url ? { kind, url, chosen: chosen || null } : null;
 }
 
-/** The box the open window has to live inside: what the user can actually see
- *  of the list, in viewport pixels. Measured at open time and again on every
- *  scroll/resize.
- *
- *  The panel document is what scrolls (`.views` grows with its own content), so
- *  that element's rectangle reaches far above and far below the fold: taken
- *  alone it would let a window on a low row hang under the status bar, off the
- *  bottom of the screen. It is intersected with the viewport, and then with the
- *  sticky bars, which float over the list and would cover a window that is only
- *  nominally "inside" it. */
-function peekViewport() {
-  let left = 0;
-  let top = 0;
-  let right = window.innerWidth;
-  let bottom = window.innerHeight;
-  const scroller = document.querySelector(".views");
-  if (scroller) {
-    const box = scroller.getBoundingClientRect();
-    if (box.width > 0 && box.height > 0) {
-      left = Math.max(left, box.left + scroller.clientLeft);
-      top = Math.max(top, box.top + scroller.clientTop);
-      right = Math.min(right, box.right);
-      bottom = Math.min(bottom, box.bottom);
-    }
-  }
-  for (const [selector, edge] of [[".topbar", "top"], [".statusbar", "bottom"]]) {
-    const bar = document.querySelector(selector);
-    if (!bar) continue;
-    const box = bar.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) continue;
-    if (edge === "top") top = Math.min(Math.max(top, box.bottom), bottom);
-    else bottom = Math.max(Math.min(bottom, box.top), top);
-  }
-  return {
-    left,
-    top,
-    width: Math.max(PEEK_WIN_MIN_W, right - left),
-    height: Math.max(120, bottom - top),
-  };
-}
-
-/** Biggest 16:9 window that still fits inside the panel, honouring the bounds. */
-function peekWindowSize(view) {
-  const avail = view.width - PEEK_WIN_INSET * 2;
-  const width = Math.max(PEEK_WIN_MIN_W, Math.min(PEEK_WIN_MAX_W, Math.round(avail)));
-  return { width, height: Math.round((width * 9) / 16) };
-}
-
-/** The peek's resting tile: a small square chip, not a fixed 16:9 box. */
-const PEEK_TILE = 40;
-
-/** Top edge that keeps the open window clear of its own row's action strip. The
- *  window is taller than a row, so centring it on one always buries the strip:
- *  the download button the pointer is heading for sat under the picture, which
- *  both hid it and swallowed the click. It goes under the strip first — the row
- *  itself then stays whole, title and controls alike — and over it when the
- *  scroller has no room below. Null when neither side fits, and the caller
- *  falls back to its clamped centre. */
-function peekClearTop(row, size, minTop, maxTop) {
-  const actions = row.refs.actions;
-  if (!actions) return null;
-  const strip = actions.getBoundingClientRect();
-  if (strip.height <= 0) return null;
-  const below = strip.bottom + PEEK_WIN_GAP;
-  if (below <= maxTop) return below;
-  const above = strip.top - PEEK_WIN_GAP - size.height;
-  return above >= minTop ? above : null;
-}
-
-/** Writes the measured rectangle onto the open window: centred across the panel,
- *  beside its own row and clear of that row's action strip, then slid back
- *  inside the scroller so it is never cropped by an edge. */
-function placePeek(row) {
-  const tile = row && row.refs.peek;
-  if (!tile || !tile.classList.contains("is-live")) return;
-  const view = peekViewport();
-  const size = peekWindowSize(view);
-  const box = row.li.getBoundingClientRect();
-  const minTop = view.top + PEEK_WIN_INSET;
-  const maxTop = view.top + view.height - PEEK_WIN_INSET - size.height;
-  let top = peekClearTop(row, size, minTop, maxTop);
-  if (top === null) top = box.top + box.height / 2 - size.height / 2;
-  top = maxTop < minTop ? minTop : Math.min(Math.max(top, minTop), maxTop);
-  // Size first, then read the tile's OWN rendered width back: it carries a 1px
-  // border on each side, so the layout box is 2px wider than the number we just
-  // wrote. Clamping against the written number left the window exactly those two
-  // pixels past the right edge, which the eye reads as a cropped preview.
-  tile.style.width = `${size.width}px`;
-  tile.style.height = `${size.height}px`;
-  // Centre across the panel, then clamp against the tile's REAL rect and the
-  // scroller's real rect. Deriving the clamp from the numbers alone was wrong:
-  // the tile carries a border and the scroller can be a couple of pixels
-  // narrower than the box the centring used, which left the window exactly those
-  // pixels past the right edge. Measuring both rects is the only honest test.
-  const scroller = document.querySelector(".views");
-  const srect = scroller ? scroller.getBoundingClientRect() : { left: view.left, right: view.left + view.width };
-  const winW = tile.offsetWidth || size.width;
-  let left = view.left + Math.max(PEEK_WIN_INSET, (view.width - winW) / 2);
-  tile.style.left = `${Math.round(left)}px`;
-  tile.style.top = `${Math.round(top)}px`;
-  const rect = tile.getBoundingClientRect();
-  let dx = 0;
-  if (rect.right > srect.right - PEEK_WIN_INSET) dx = srect.right - PEEK_WIN_INSET - rect.right;
-  else if (rect.left < srect.left + PEEK_WIN_INSET) dx = srect.left + PEEK_WIN_INSET - rect.left;
-  if (dx) tile.style.left = `${Math.round(left + dx)}px`;
-  let dy = 0;
-  if (rect.bottom > srect.bottom - PEEK_WIN_INSET) dy = srect.bottom - PEEK_WIN_INSET - rect.bottom;
-  else if (rect.top < srect.top + PEEK_WIN_INSET) dy = srect.top + PEEK_WIN_INSET - rect.top;
-  if (dy) tile.style.top = `${Math.round(top + dy)}px`;
-}
-
-/** Runs a mutation and animates the tile from where it was to where it landed
- *  (a FLIP), so the window visibly grows out of its own slot and shrinks back
- *  into it. All other transitions are held still for the swap so the size and
- *  the transform cannot fight each other. */
-function animatePeekBox(tile, mutate) {
-  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const first = tile.getBoundingClientRect();
-  if (reduce) {
-    mutate();
-    return;
-  }
-  tile.style.transition = "none";
-  mutate();
-  const last = tile.getBoundingClientRect();
-  if (first.width && first.height && last.width && last.height) {
-    const dx = first.left + first.width / 2 - (last.left + last.width / 2);
-    const dy = first.top + first.height / 2 - (last.top + last.height / 2);
-    tile.style.transformOrigin = "center center";
-    tile.style.transform =
-      `translate(${Math.round(dx)}px, ${Math.round(dy)}px) ` +
-      `scale(${(first.width / last.width).toFixed(4)}, ${(first.height / last.height).toFixed(4)})`;
-  }
-  void tile.offsetWidth;
-  tile.style.transition = "";
-  tile.style.transform = "";
-  tile.style.transformOrigin = "";
-}
-
+/**
+ * The living preview is the row's own thumbnail: it plays IN PLACE of the still
+ * picture, and leaving the row turns it back into the picture. So there is no
+ * geometry to compute — opening lights the box (CSS does the rest) and closing
+ * just clears the class. The preview is deliberately larger than a chip
+ * (see `.item__thumb` in panel.css) so the motion is worth watching.
+ */
 function openPeekBox(row) {
   const tile = row && row.refs.peek;
   if (!tile) return;
-  // FLIP from the 40×40 chip to the video-sized window, so the checkout reads as
-  // the chip growing rather than as a box appearing from nowhere.
-  animatePeekBox(tile, () => {
-    const size = peekWindowSize(peekViewport());
-    tile.style.width = `${size.width}px`;
-    tile.style.height = `${size.height}px`;
-    tile.classList.add("is-live");
-    placePeek(row);
-  });
-  // Re-place once layout has settled: the first measurement can run against a
-  // container that is a frame away from its final width (a scrollbar appearing,
-  // a sibling reflowing), which leaves the window a couple of pixels past the
-  // edge. A frame later the width is real, and the clamp lands it exactly.
-  requestAnimationFrame(() => {
-    if (row.refs.peek === tile && tile.classList.contains("is-live")) placePeek(row);
-  });
+  tile.classList.add("is-live");
 }
 
 function closePeekBox(row) {
   const tile = row && row.refs.peek;
   if (!tile) return;
-  if (!tile.classList.contains("is-live")) {
-    for (const prop of ["width", "height", "left", "top"]) tile.style.removeProperty(prop);
-    return;
-  }
-  animatePeekBox(tile, () => {
-    tile.classList.remove("is-live", "is-playing");
-    for (const prop of ["width", "height", "left", "top"]) tile.style.removeProperty(prop);
-  });
+  tile.classList.remove("is-live", "is-playing");
 }
 
 function paintPeekTile(row) {
@@ -1876,14 +1783,19 @@ function paintPeekTile(row) {
   if (!tile) return;
   const source = peekSource(row);
   const playable = !!source && source.kind !== "audio";
-  // The slot is what the strip lays out, so it is what gets hidden: no tile at
-  // all is better than a tile that promises nothing (audio and DRM rows).
-  setHidden(row.refs.peekSlot || tile, !playable);
-  // A non-previewable row must not be a tab stop either; aria-disabled alone
-  // still leaves the element focusable.
-  tile.tabIndex = playable ? 0 : -1;
-  // The picture the preview opens with — the row's own frame — so the window is
-  // never a black box while its first bytes are on the wire.
+  // A row that cannot be previewed (audio, DRM, dead) keeps its plain
+  // thumbnail; there is no chip to hide any more, so the box simply stays a
+  // still frame.
+  if (playable) {
+    tile.tabIndex = 0;
+    tile.removeAttribute("aria-disabled");
+  } else {
+    tile.tabIndex = -1;
+    tile.setAttribute("aria-disabled", "true");
+    tile.classList.remove("is-live", "is-playing");
+  }
+  // The still picture the box shows — the row's own frame — so a hover turns a
+  // real picture into a video instead of a black box.
   const poster = posterFor(row);
   if (row.refs.poster) {
     const wanted = poster || "";
@@ -1896,10 +1808,9 @@ function paintPeekTile(row) {
   }
   const hasPoster = !!poster;
   if (tile.classList.contains("has-poster") !== hasPoster) tile.classList.toggle("has-poster", hasPoster);
-  // The glyph is the resting state of the tile and the "working on it" state
-  // once the window is open; it only steps aside for actual moving pixels.
+  // The play glyph only shows while idle and unplayed; once pixels move, or a
+  // still picture is present, it steps aside.
   if (row.refs.idle) setHidden(row.refs.idle, (peek.row === row && peek.playing) || hasPoster);
-  setAttr(tile, "aria-disabled", playable ? "false" : "true");
 }
 
 /** The preview picture for a row: the grabbed frame, else the page's poster. */
@@ -1922,37 +1833,25 @@ function peekNotePoint(event) {
   }
 }
 
-/** True when (x, y) is on the row, on the open picture, or in the small gap
- *  between them. The window is deliberately placed clear of the row, so the two
- *  rectangles do not touch: without the gap the pointer would have to cross a
- *  dead band to reach the picture and the window would close on the way. */
+/** True when (x, y) is on the row. Since the living preview is the row's own
+ *  thumbnail, being on the row is exactly being in the preview's presence — the
+ *  old gap-between-window-and-row logic has no meaning now. */
 function peekInPresence(row, x, y) {
   if (typeof x !== "number" || typeof y !== "number") return true;
   const pad = 10;
   const box = row.li.getBoundingClientRect();
-  if (x >= box.left - pad && x <= box.right + pad && y >= box.top - pad && y <= box.bottom + pad) return true;
-  const tile = row.refs.peek;
-  if (tile && tile.classList.contains("is-live")) {
-    const win = tile.getBoundingClientRect();
-    if (x >= win.left - pad && x <= win.right + pad && y >= win.top - pad && y <= win.bottom + pad) return true;
-    // The band between the row and the window is part of the same gesture.
-    const top = Math.min(box.bottom, win.top);
-    const bottom = Math.max(box.top, win.bottom);
-    const left = Math.min(box.left, win.left);
-    const right = Math.max(box.right, win.right);
-    if (x >= left - pad && x <= right + pad && y >= top - pad && y <= bottom + pad) return true;
-  }
-  return false;
+  return x >= box.left - pad && x <= box.right + pad && y >= box.top - pad && y <= box.bottom + pad;
 }
 
 /**
- * True when the pointer is on a thing the user can act on. The peek's own slot
- * is the one exception: the tile inside it carries `role="button"` because it
- * opens the large preview, and hovering it is how the window is summoned.
+ * True when the pointer is on a thing the user can act on. The preview tile is
+ * the one exception: it carries `role="button"` because clicking it opens the
+ * screening room, and hovering the row (which contains it) is how the living
+ * preview is summoned in the first place.
  */
 function overPeekControl(node) {
   const control = node && node.closest && node.closest("button, select, a, input, textarea, [role='button']");
-  return !!control && !control.closest("[data-peek-slot]");
+  return !!control && !control.closest("[data-peek]");
 }
 
 /** Pointer is on the row: wait out the intent delay, then open the window. */
@@ -2023,8 +1922,6 @@ function peekStop(reason) {
   }
   for (const url of peek.urls) URL.revokeObjectURL(url);
   peek.urls.length = 0;
-  peek.stripFrames.length = 0;
-  peek.stripToken = -1;
   const row = peek.row;
   peek.row = null;
   peek.remote = false;
@@ -2115,7 +2012,9 @@ async function peekStart(row, token) {
   openPeekBox(row);
   row.li.classList.add("is-peeking");
   if (row.refs.idle) setHidden(row.refs.idle, false);
-  tile.insertBefore(media, tile.firstChild);
+  // Appended (not prepended): the living video sits ON TOP of the still poster,
+  // and the play glyph (which carries a z-index) stays above both.
+  tile.appendChild(media);
   peek.media = media;
   peek.playing = false;
   peek.remote = false;
@@ -3379,6 +3278,7 @@ function normalizeItems(reply) {
     scanPreparing = 0;
     return [];
   }
+  // A video is listed only once its preview picture exists.
   const rows = reply.items.filter(visibleItem);
   // Detected but not yet row-worthy: a blob player still waiting for the page
   // to fetch the stream behind it, or an item whose preview picture is still
@@ -3610,22 +3510,11 @@ function bind() {
   el.historyToggle && el.historyToggle.addEventListener("click", toggleHistory);
 
   document.addEventListener("keydown", onKeydown);
-  // The open window is pinned to a viewport rectangle, so it has to be told when
-  // that rectangle moves: the list scrolling, the settings drawer opening, or
-  // the panel itself being resized by its edge.
+  // A frame grab is one-at-a-time and fed from the scan, but a row that comes
+  // into view should not wait for the next scan: nudge the pump on scroll/resize.
   const scroller = document.querySelector(".views");
-  if (scroller) {
-    scroller.addEventListener(
-      "scroll",
-      () => {
-        if (peek.row) placePeek(peek.row);
-      },
-      { passive: true },
-    );
-  }
-  window.addEventListener("resize", () => {
-    if (peek.row) placePeek(peek.row);
-  });
+  if (scroller) scroller.addEventListener("scroll", () => pumpPrep(), { passive: true });
+  window.addEventListener("resize", () => pumpPrep());
   window.addEventListener("pagehide", () => {
     peekStop();
     if (player) {
