@@ -189,6 +189,32 @@ try {
     `toggle=${JSON.stringify(g.toggle)} video=${JSON.stringify(g.video)}`
   );
 
+  // 8. The cluster must appear ONLY when the video is basically filling the
+  // view. A chip lingering over a half-scrolled-away video looked cheap; the
+  // frame carries data-show="0" then.
+  const showOf = async () =>
+    await page.evalSync(
+      `(() => { const h = document.querySelector('[data-np-magpie="overlay"]'); return h && h.shadowRoot.querySelector('.frame').getAttribute('data-show'); })()`
+    );
+  // Make the video comfortably small & fully in view first.
+  await page.evaluate(`window.__scroll(0); window.__move(40, 60); window.__size(480, 270); true`);
+  await sleep(600);
+  check("the cluster is shown while the video fills the view", (await showOf()) === "1", `data-show=${await showOf()}`);
+  // Scroll it half out of the top of the window → it must fade away.
+  await page.evaluate(`window.__scroll(260); true`);
+  await sleep(700);
+  check("the cluster is hidden once the video is half scrolled away", (await showOf()) === "0", `data-show=${await showOf()}`);
+  check(
+    "the hidden cluster is not interactive (pointer-events off)",
+    await page.evalSync(
+      `(() => { const h = document.querySelector('[data-np-magpie="overlay"]'); const f = h.shadowRoot.querySelector('.frame'); return getComputedStyle(f).pointerEvents === 'none'; })()`
+    )
+  );
+  // Bring it fully back into view → it returns.
+  await page.evaluate(`window.__scroll(0); true`);
+  await sleep(700);
+  check("the cluster returns when the video is back in full view", (await showOf()) === "1", `data-show=${await showOf()}`);
+
   await closePage(browser, page);
 } catch (e) {
   check("the anchors harness ran to completion", false, (e && e.stack) || String(e));

@@ -3,6 +3,30 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.7.0 — 2026-12-14 — The controls truly stick to the video (and step aside)
+
+### Fixed
+- **The buttons no longer lag the picture on a fast scroll.** They used to be a
+  `position:fixed` layer whose box was rewritten every animation frame; a fixed
+  layer composites apart from the page, so it fell a frame behind while
+  scrolling and visibly slid against the video. The overlay host is now
+  anchored with `position:absolute` **inside the page content** — a child of the
+  video's nearest positioned ancestor — so the browser scrolls the video and the
+  buttons together natively. No per-frame maths, no lag, at any scroll speed.
+
+### Changed
+- **The cluster only appears when it is wanted.** It now fades out unless the
+  video is essentially filling the view (≥85% coverage), so it never floats over
+  a half-scrolled-away video. An `IntersectionObserver` trigger plus a cheap
+  safety interval drive the check; the geometry write is skipped unless a value
+  actually changed.
+- Geometry is expressed relative to the anchor and only recomputed on layout
+  changes (resize, mutation, fullscreen) — never on scroll.
+- The host self-heals onto the video when a re-render tears it out, and re-homes
+  into the fullscreen element while fullscreen.
+- Tests: `tests/e2e/anchors.mjs` gains a scroll-visibility section, and the
+  geometry fixture can now scroll.
+
 ## 3.6.0 — 2026-12-12 — Downloads keep their sound; the toggle moves off the player
 
 Two bugs the user hit in real use.

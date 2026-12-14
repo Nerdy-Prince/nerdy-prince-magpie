@@ -13,6 +13,9 @@
            style="position:absolute;top:40px;left:60px;width:480px;height:270px"></video>
   </div>
 
+  <!-- Tall filler so the page can actually scroll the video out of view. -->
+  <div style="height:2000px"></div>
+
   <script>
     // Page hooks for the test: move and resize the player and report nothing —
     // the test reads the geometry straight off the overlay host.
@@ -26,6 +29,7 @@
       v.style.width = w + 'px';
       v.style.height = h + 'px';
     };
+    window.__scroll = (y) => window.scrollTo(0, y);
   </script>
 </body>
 </html>

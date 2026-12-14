@@ -6,21 +6,22 @@
 // at the video's bottom-LEFT corner, and a Download button at its bottom-RIGHT
 // corner.
 //
-// The buttons are *anchored*, not floating. Each video gets one host element
-// that is pinned to the video's own rectangle, and each button is pinned to a
-// corner *inside* that host with plain `left`/`right`/`bottom`. That is the same
-// model the Telegram GIF bridge uses: the control is bound to the media box
-// rather than re-placed on a drifting overlay, so it stays welded to the corner
-// through page scroll, layout shifts, resizes and fullscreen — and it moves and
-// scales *with the picture*. The previous version placed the whole cluster at
-// the video's TOP corner with a guessed width, which is exactly why a moving
-// picture tore the buttons out of position.
+// HOW THEY STICK TO THE VIDEO (this is the part that makes it feel professional):
+// the previous version pinned a `position: fixed` host over the video and
+// rewrote its `getBoundingClientRect()` every animation frame. A fixed layer is
+// composited apart from the page, so on a fast scroll the JS placed it one frame
+// behind and it visibly *lagged* the picture — like a decal that never quite
+// arks. Instead we now anchor the host with `position: absolute` *inside the
+// page content*, as a child of the video's nearest positioned ancestor. Both the
+// video and our host are then part of the same scroll flow, so the browser moves
+// them together natively — no per-frame maths, no lag, at any scroll speed. We
+// only recompute geometry when the layout can actually change (resize, a DOM
+// mutation, fullscreen), never on scroll.
 //
-// Design rules, straight from the user:
-//   * Record lives at every video's bottom-LEFT corner, Download at its
-//     bottom-RIGHT corner — always, for every video, whatever its size;
-//   * tiny and minimal — it must never spoil watching the video;
-//   * it fades away completely on one click and comes back on the next.
+// It also only appears when it is wanted: an IntersectionObserver plus a
+// "coverage" check hide the whole cluster unless the video is essentially fully
+// in view (or, for a video larger than the window, filling it). A chip lingering
+// over a half-scrolled-away video looked cheap; now it fades out cleanly.
 //
 // Everything is rendered inside a Shadow DOM so neither the page's CSS nor the
 // extension's can leak into the other.
@@ -40,11 +41,21 @@
   const MIN_H = 124;
   /** Don't let more than this many clusters exist at once. */
   const MAX_VIDEOS = 24;
+  /**
+   * The video must cover at least this fraction of what could be on screen to
+   * earn the controls: ≥85% of the video when it is smaller than the window, or
+   * ≥85% of the window when the video is bigger than it. Below this the whole
+   * cluster fades away — a control floating over a mostly-off-screen video reads
+   * as a bug.
+   */
+  const MIN_COVERAGE = 0.85;
+  /** IntersectionObserver steps, so our own coverage check is re-run as a video
+   *  scrolls in and out. The callback is a *trigger* only; we compute the truth. */
+  const THRESHOLDS = Array.from({ length: 21 }, (_, i) => i / 20);
 
-  /** One entry per live <video>: its element, its shadow host, its buttons. */
+  /** One entry per live <video>: its element, anchor, shadow host, its buttons. */
   const live = new Map(); // HTMLVideoElement -> record
-  let byVideo = new WeakMap();
-  let raf = 0;
+  const byVideo = new WeakMap();
   let paused = false;
 
   // The "hidden" preference is per browser, not per page: a user who hid the
@@ -53,6 +64,11 @@
   try {
     chrome.storage.local.get(HIDE_KEY, (v) => {
       hidden = !!(v && v[HIDE_KEY]);
+      paintAll();
+    });
+    chrome.storage.onChanged?.addListener((changes, area) => {
+      if (area !== "local" || !changes[HIDE_KEY]) return;
+      hidden = !!changes[HIDE_KEY].newValue;
       paintAll();
     });
   } catch {
@@ -91,16 +107,19 @@
 
   const CSS = `
     :host { all: initial; }
-    /* The host is an invisible frame pinned to the video's own rectangle. The
-       buttons are anchored to its corners, so they ride the picture exactly the
-       way the GIF bridge's button rides its media box. */
+    /* The host is an invisible frame that exactly covers the video's box. It is
+       an absolutely-positioned child of the video's own container, so it scrolls
+       with the picture natively (no lag) instead of chasing it each frame. */
     .frame {
       position: absolute;
       inset: 0;
-      z-index: 2147483300;
       pointer-events: none;
       font: 500 12px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      opacity: 1;
+      transition: opacity .18s ease;
     }
+    /* Hidden when the video is not basically filling the view — see MIN_COVERAGE. */
+    .frame[data-show="0"] { opacity: 0; pointer-events: none; }
     .corner {
       position: absolute;
       bottom: ${INSET}px;
@@ -127,8 +146,6 @@
       transition: opacity .22s ease;
     }
 
-    .frame[data-hidden="1"] .corner,
-    .frame[data-hidden="1"] .toggle-wrap { opacity: 0; pointer-events: none; }
     .frame[data-collapsed="1"] .corner { opacity: 0; pointer-events: none; transform: translateY(4px); }
     button {
       pointer-events: auto;
@@ -191,7 +208,6 @@
 
     .toast {
       position: absolute;
-      z-index: 2147483301;
       left: 50%;
       bottom: 48px;
       transform: translate(-50%, 6px);
@@ -227,19 +243,43 @@
   const SHOW_ICON =
     '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 8 6.5l4 4"/><path d="M4 5.5 8 1.5l4 4"/></svg>';
 
-  function makeHost() {
+  // -------------------------------------------------------------------------
+  // Anchoring — the host lives *in the content*, welded to the video's box.
+  // -------------------------------------------------------------------------
+
+  /**
+   * The nearest ancestor that can serve as the containing block for an
+   * absolutely-positioned child, plus whether we had to fall back to the
+   * document root (in which case the containing block is the initial containing
+   * block and offsets are simply document coordinates). Walking to a positioned
+   * ancestor (or the body) keeps both the video and our host inside the same
+   * scroll flow, so the browser scrolls them together with no JS in the loop.
+   */
+  function findAnchor(video) {
+    let el = video.parentElement;
+    while (el && el !== document.documentElement) {
+      try {
+        if (getComputedStyle(el).position !== "static") return { el, root: false };
+      } catch {
+        /* ignore */
+      }
+      el = el.parentElement;
+    }
+    return { el: document.body || document.documentElement, root: true };
+  }
+
+  function makeHost(anchor) {
     const host = document.createElement("div");
     host.setAttribute("data-np-magpie", "overlay");
-    // The host is a zero-size, fixed frame pinned to the video's viewport box;
-    // `all:initial` shields it from any page rule. `place()` sets its
-    // top/left/width/height from the video's rectangle every frame.
+    // `all:initial` shields the host from any page rule; position/size are set
+    // from the video's box in `measure()`.
     host.style.cssText =
-      "all:initial;position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;";
+      "all:initial;position:absolute;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483300;";
     const root = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = CSS;
     root.appendChild(style);
-    document.documentElement.appendChild(host);
+    anchor.appendChild(host);
     return { host, root };
   }
 
@@ -251,12 +291,15 @@
     if (byVideo.has(video)) return;
     if (live.size >= MAX_VIDEOS) return;
 
-    const { host, root } = makeHost();
+    const found = findAnchor(video);
+    const baseAnchor = found.el;
+    const baseRoot = found.root;
+    const { host, root } = makeHost(baseAnchor);
     const frame = document.createElement("div");
     frame.className = "frame";
     // Shown by default (one-click Download/Record), until the user tucks it away.
     frame.setAttribute("data-collapsed", hidden ? "1" : "0");
-    frame.setAttribute("data-hidden", "0");
+    frame.setAttribute("data-show", "0");
 
     // Left corner: Record (the "Stream" button). Right corner: Download.
     const leftCorner = document.createElement("div");
@@ -308,7 +351,22 @@
       toastTimer = setTimeout(() => toast.setAttribute("data-show", "0"), ms);
     };
 
-    const entry = { video, host, frame, toggle, dl, rec, say, recState: null, timer: 0 };
+    const entry = {
+      video,
+      baseAnchor,
+      baseRoot,
+      anchor: baseAnchor,
+      host,
+      frame,
+      toggle,
+      dl,
+      rec,
+      say,
+      recState: null,
+      timer: 0,
+      io: null,
+      ro: null,
+    };
     byVideo.set(video, entry);
     live.set(video, entry);
 
@@ -341,9 +399,113 @@
       void toggleRecord(entry);
     });
 
-    // Track this cluster while the video is in the page.
-    place(entry);
-    schedule();
+    // Observe visibility: IO is only a *trigger*; `measure()` computes the real
+    // coverage (IO's own ratio is relative to the video, which is wrong for a
+    // video larger than the window).
+    try {
+      entry.io = new IntersectionObserver(() => measure(entry), { threshold: THRESHOLDS });
+      entry.io.observe(video);
+    } catch {
+      /* older engine — the safety interval still keeps it correct */
+    }
+    // Re-measure when the video or its container changes size.
+    try {
+      if (typeof ResizeObserver === "function") {
+        entry.ro = new ResizeObserver(() => measure(entry));
+        entry.ro.observe(video);
+        if (baseAnchor && baseAnchor.nodeType === 1) entry.ro.observe(baseAnchor);
+      }
+    } catch {
+      /* ignore */
+    }
+
+    measure(entry);
+  }
+
+  /** Move the host under whichever element is actually being painted. */
+  function ensureAnchor(entry) {
+    const v = entry.video;
+    const want =
+      document.fullscreenElement && document.fullscreenElement.contains(v)
+        ? document.fullscreenElement
+        : (entry.anchor && entry.anchor.isConnected ? entry.anchor : entry.baseAnchor);
+    if (!want || !want.isConnected) return;
+    // Re-attach when the host was torn out (a re-render that keeps the <video>
+    // but drops our node) or when fullscreen re-homed us.
+    if (entry.anchor !== want || !entry.host.isConnected) {
+      entry.anchor = want;
+      want.appendChild(entry.host);
+    }
+  }
+
+  /**
+   * Recompute the host's box and whether the cluster deserves to be on screen.
+   * Geometry is expressed *relative to the anchor* (not the viewport), so it
+   * stays valid through scrolling and only needs updating when the layout
+   * genuinely changes.
+   */
+  function measure(entry) {
+    const v = entry.video;
+    if (!v.isConnected) {
+      detach(v);
+      return;
+    }
+    ensureAnchor(entry);
+    const anchor = entry.anchor;
+
+    const vr = v.getBoundingClientRect();
+    let visibleStyle = true;
+    try {
+      visibleStyle = getComputedStyle(v).visibility !== "hidden";
+    } catch {
+      /* ignore */
+    }
+    const big = vr.width >= MIN_W && vr.height >= MIN_H && visibleStyle;
+    const show = big && !paused && coverageOf(vr) >= MIN_COVERAGE;
+
+    // Write geometry only when it actually moved — avoids needless style recalc.
+    if (anchor && anchor.isConnected) {
+      let left, top;
+      if (entry.baseRoot && anchor === entry.baseAnchor) {
+        // Containing block is the initial containing block: offsets are document
+        // coordinates (scroll + viewport), independent of the body's margin.
+        left = Math.round(vr.left + (window.scrollX || 0));
+        top = Math.round(vr.top + (window.scrollY || 0));
+      } else {
+        const ar = anchor.getBoundingClientRect();
+        left = Math.round(vr.left - ar.left + anchor.scrollLeft - anchor.clientLeft);
+        top = Math.round(vr.top - ar.top + anchor.scrollTop - anchor.clientTop);
+      }
+      const w = Math.round(vr.width);
+      const h = Math.round(vr.height);
+      const s = entry.host.style;
+      if (entry._l !== left) s.left = left + "px";
+      if (entry._t !== top) s.top = top + "px";
+      if (entry._w !== w) s.width = w + "px";
+      if (entry._h !== h) s.height = h + "px";
+      entry._l = left;
+      entry._t = top;
+      entry._w = w;
+      entry._h = h;
+    }
+
+    const want = show ? "1" : "0";
+    if (entry.frame.getAttribute("data-show") !== want) entry.frame.setAttribute("data-show", want);
+  }
+
+  /** How much of what could be on screen is actually covered by the video. */
+  function coverageOf(vr) {
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (vw <= 0 || vh <= 0 || vr.width <= 0 || vr.height <= 0) return 0;
+    const w = Math.max(0, Math.min(vr.right, vw) - Math.max(vr.left, 0));
+    const h = Math.max(0, Math.min(vr.bottom, vh) - Math.max(vr.top, 0));
+    const denom = Math.min(vr.width * vr.height, vw * vh);
+    return denom > 0 ? (w * h) / denom : 0;
+  }
+
+  function measureAll() {
+    for (const entry of live.values()) measure(entry);
   }
 
   function persistHidden(value) {
@@ -359,61 +521,15 @@
     const entry = byVideo.get(video);
     if (!entry) return;
     if (entry.recState) stopRecord(entry, "video removed").catch(() => {});
+    try {
+      entry.io?.disconnect();
+      entry.ro?.disconnect();
+    } catch {
+      /* ignore */
+    }
     entry.host.remove();
     byVideo.delete(video);
     live.delete(video);
-  }
-
-  // -------------------------------------------------------------------------
-  // Positioning — a fixed frame exactly covering the video's viewport box.
-  //
-  // Because the frame's corners are the video's corners, the buttons welded to
-  // `left`/`right`/`bottom` of the frame are welded to the video's corners. The
-  // host is `position: fixed` and laid over the video's `getBoundingClientRect`
-  // (viewport coordinates, so this is correct even when the page scrolls inside
-  // a nested container rather than the window). A continuous rAF loop keeps it
-  // glued while the picture moves, resizes or goes fullscreen.
-  // -------------------------------------------------------------------------
-
-  function place(entry) {
-    const v = entry.video;
-    if (!v.isConnected) {
-      detach(v);
-      return;
-    }
-    const r = v.getBoundingClientRect();
-    const visible =
-      r.width >= MIN_W &&
-      r.height >= MIN_H &&
-      r.bottom > 0 &&
-      r.top < (window.innerHeight || 0) &&
-      r.right > 0 &&
-      r.left < (window.innerWidth || 0) &&
-      getComputedStyle(v).visibility !== "hidden";
-    const frame = entry.frame;
-    if (!visible) {
-      if (frame.getAttribute("data-hidden") !== "1") frame.setAttribute("data-hidden", "1");
-      return;
-    }
-    if (frame.getAttribute("data-hidden") !== "0") frame.setAttribute("data-hidden", "0");
-    // getBoundingClientRect is exactly what a fixed frame wants: viewport
-    // coordinates. No scroll arithmetic, no containing-block surprises.
-    const host = entry.host;
-    host.style.top = `${Math.round(r.top)}px`;
-    host.style.left = `${Math.round(r.left)}px`;
-    host.style.width = `${Math.round(r.width)}px`;
-    host.style.height = `${Math.round(r.height)}px`;
-  }
-
-  function schedule() {
-    if (raf || paused) return;
-    raf = requestAnimationFrame(tick);
-  }
-
-  function tick() {
-    raf = 0;
-    for (const entry of live.values()) place(entry);
-    if (live.size) schedule();
   }
 
   // The side panel follows the visible video, so the buttons do too — but a
@@ -426,7 +542,7 @@
         entry.toggle.innerHTML = want === "1" ? SHOW_ICON : TUCK_ICON;
       }
     }
-    schedule();
+    measureAll();
   }
 
   // -------------------------------------------------------------------------
@@ -463,18 +579,8 @@
     // A YouTube element, for instance, exposes video only. So the mime is chosen
     // from the tracks that actually exist.
     const opts = hasAudio
-      ? [
-          "video/webm;codecs=vp9,opus",
-          "video/webm;codecs=vp8,opus",
-          "video/webm",
-          "video/mp4",
-        ]
-      : [
-          "video/webm;codecs=vp9",
-          "video/webm;codecs=vp8",
-          "video/webm",
-          "video/mp4",
-        ];
+      ? ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4"]
+      : ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"];
     for (const mime of opts) {
       try {
         if (window.MediaRecorder && MediaRecorder.isTypeSupported(mime)) return mime;
@@ -649,7 +755,6 @@
   // -------------------------------------------------------------------------
 
   function scan() {
-    if (document.hidden) return;
     const videos = document.querySelectorAll("video");
     let count = 0;
     for (const v of videos) {
@@ -684,26 +789,48 @@
     /* detached */
   }
 
-  window.addEventListener("scroll", () => schedule(), { passive: true, capture: true });
-  window.addEventListener("resize", () => schedule(), { passive: true });
+  // NOTE: no `scroll` listener that repositions anything — the whole point of
+  // anchoring inside the content is that scrolling needs no JS at all. We only
+  // re-measure on things that can change the layout or the visibility gate.
+  window.addEventListener("resize", () => measureAll(), { passive: true });
   document.addEventListener("visibilitychange", () => {
     paused = document.hidden;
-    if (!paused) schedule();
+    if (!paused) {
+      measureAll();
+      scheduleScan();
+    }
   });
-  document.addEventListener("fullscreenchange", () => schedule());
+  document.addEventListener("fullscreenchange", () => {
+    measureAll();
+    scheduleScan();
+  });
+  window.addEventListener("load", () => measureAll());
 
   // A video that starts playing is definitely a player worth a control.
-  ["play", "playing", "loadedmetadata"].forEach((evt) =>
+  ["play", "playing", "loadedmetadata", "resize"].forEach((evt) =>
     document.addEventListener(
       evt,
       (e) => {
         const t = e.target;
-        if (t && t.tagName === "VIDEO") scheduleScan();
-        schedule();
+        if (t && t.tagName === "VIDEO") {
+          const entry = byVideo.get(t);
+          if (entry) measure(entry);
+          else scheduleScan();
+        }
+        measureAll();
       },
       true
     )
   );
+
+  // A low-frequency safety net: catches exotic layouts (sticky bars, internal
+  // scrollers, page animations moving the video) that shift the video without a
+  // resize or mutation. It only writes when a value actually changed, so it is a
+  // no-op the rest of the time — and it never runs on scroll (scrolling needs no
+  // JS at all, because the host is anchored inside the content).
+  setInterval(() => {
+    if (!document.hidden) measureAll();
+  }, 250);
 
   scan();
   scheduleScan();
