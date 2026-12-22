@@ -459,22 +459,34 @@ export async function runHls(plan, store, name, opts = {}) {
     // progress report is stored, and re-fetching it would double it.
     for (const i of recordedIds(handle)) skip.add(i);
 
+    // One writer at a time: several fetch workers call flush() concurrently
+    // when segments finish out of order. Two interleaved writers could call
+    // handle.write() for adjacent segments at the same moment and race the
+    // store offset, so the second caller simply lets the active flush drain
+    // the newly-ready entries.
+    let flushing = false;
     const flush = async () => {
-      while (nextWrite < total) {
-        if (skip.has(nextWrite)) {
+      if (flushing) return;
+      flushing = true;
+      try {
+        while (nextWrite < total) {
+          if (skip.has(nextWrite)) {
+            nextWrite++;
+            doneSegments++;
+            onProgress(doneSegments, total, handle.size);
+            continue;
+          }
+          if (!ready.has(nextWrite)) return;
+          const buf = ready.get(nextWrite);
+          ready.delete(nextWrite);
+          await handle.write(nextWrite, buf);
           nextWrite++;
           doneSegments++;
+          onSegment(nextWrite - 1);
           onProgress(doneSegments, total, handle.size);
-          continue;
         }
-        if (!ready.has(nextWrite)) return;
-        const buf = ready.get(nextWrite);
-        ready.delete(nextWrite);
-        await handle.write(nextWrite, buf);
-        nextWrite++;
-        doneSegments++;
-        onSegment(nextWrite - 1);
-        onProgress(doneSegments, total, handle.size);
+      } finally {
+        flushing = false;
       }
     };
 
@@ -977,15 +989,38 @@ export async function runDirect(url, store, name, opts = {}) {
     let received = contentRange ? rangeStart : 0;
     let appended = 0;
 
+    // Fetch streams deliver small (often 64KB) chunks. Writing every chunk
+    // separately makes the sink do one open/write/close cycle per 64KB and
+    // floods storage with progress messages; batching ~1MB keeps appends
+    // cheap while losing at most one batch if the process is killed (the
+    // resume offsets still line up because the batch is written atomically).
+    const DIRECT_BATCH_BYTES = 1024 * 1024;
+    const batch = [];
+    let batchLen = 0;
+    const flushBatch = async () => {
+      if (!batch.length) return;
+      const out = batch.length === 1 ? batch[0] : concatBytes(batch, batchLen);
+      batch.length = 0;
+      batchLen = 0;
+      await handle.append(out);
+      appended += out.length;
+      received = (contentRange ? rangeStart : 0) + appended;
+      onProgress(received, fullSize || handle.size);
+    };
+    const pushChunk = async (chunk) => {
+      if (!chunk || !chunk.length) return;
+      batch.push(chunk);
+      batchLen += chunk.length;
+      if (batchLen >= DIRECT_BATCH_BYTES) await flushBatch();
+    };
+
     const drain = async (res) => {
       // `timedChunks` gives each read its own idle ceiling: a big file that keeps
       // streaming is fine, a body that goes silent aborts instead of hanging.
       for await (const chunk of timedChunks(res, reqOpts.timeoutMs)) {
-        await handle.append(chunk);
-        appended += chunk.length;
-        received = (contentRange ? rangeStart : 0) + appended;
-        onProgress(received, fullSize || handle.size);
+        await pushChunk(chunk);
       }
+      await flushBatch();
     };
 
     await drain(head);
@@ -999,7 +1034,7 @@ export async function runDirect(url, store, name, opts = {}) {
       throw new JobError(ERROR.RANGE_MISMATCH, `expected ${fullSize} bytes, received ${received}`);
     }
 
-    return { ok: true, bytesWritten: handle.size, total: fullSize || handle.size, format: guessDirectFormat(url) };
+    return { ok: true, bytesWritten: handle.size, total: fullSize || handle.size, format: guessDirectFormat(url, head.headers.get("content-type") || "") };
   } finally {
     await handle.close().catch(() => {});
   }
@@ -1010,12 +1045,25 @@ async function fillTail(url, handle, start, total, reqOpts, onProgress) {
   while (received < total) {
     const res = await request(url, { ...reqOpts, headers: { ...(reqOpts.headers || {}), Range: `bytes=${received}-` } });
     let added = 0;
-    for await (const chunk of timedChunks(res, reqOpts.timeoutMs)) {
-      await handle.append(chunk);
-      added += chunk.length;
-      received += chunk.length;
+    const tailBatch = [];
+    let tailLen = 0;
+    const flushTail = async () => {
+      if (!tailBatch.length) return;
+      const out = tailBatch.length === 1 ? tailBatch[0] : concatBytes(tailBatch, tailLen);
+      tailBatch.length = 0;
+      tailLen = 0;
+      await handle.append(out);
+      added += out.length;
+      received += out.length;
       onProgress(received, total);
+    };
+    for await (const chunk of timedChunks(res, reqOpts.timeoutMs)) {
+      if (!chunk || !chunk.length) continue;
+      tailBatch.push(chunk);
+      tailLen += chunk.length;
+      if (tailLen >= 1024 * 1024) await flushTail();
     }
+    await flushTail();
     if (added === 0) {
       throw new JobError(ERROR.RANGE_MISMATCH, `range request at ${received} returned no data`);
     }
@@ -1030,12 +1078,29 @@ async function fillTail(url, handle, start, total, reqOpts, onProgress) {
  * `.mp3` download landed on disk with the wrong extension and the wrong MIME
  * type. When the URL says nothing, MP4 is the best guess — it is the container
  * the web serves most often, and a wrong extension is still fixable by the user.
+ *
+ * `contentType` participates too: many HLS CDNs serve an MPEG-TS stream from a
+ * path ending in `.mp4`. The bytes are a transport stream, so the output is
+ * named `.ts` (and remuxed to a real MP4 afterwards).
  */
 const DIRECT_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ts|flv|ogv|3gp|m4a|mp3|aac|ogg|oga|opus|wav|flac)(?:[?#]|$)/i;
 
-function guessDirectFormat(url) {
+export function guessDirectFormat(url, contentType = "") {
+  const ct = String(contentType || "").split(";")[0].trim().toLowerCase();
+  if (/^(video\/mp2t|video\/mpeg-ts|application\/mp2t)$/.test(ct)) return "ts";
   const m = DIRECT_EXT_RE.exec(String(url));
   return m ? m[1].toLowerCase() : "mp4";
+}
+
+/** Join byte chunks into one buffer. */
+function concatBytes(chunks, total) {
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
 }
 
 function int(v) {

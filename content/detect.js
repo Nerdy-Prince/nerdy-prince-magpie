@@ -136,7 +136,14 @@
   function labelFor(el, url) {
     const own = safely(() =>
       el && el.getAttribute
-        ? String(el.getAttribute("title") || el.getAttribute("aria-label") || el.getAttribute("data-title") || "").trim()
+        ? String(
+            el.getAttribute("title") ||
+              el.getAttribute("aria-label") ||
+              el.getAttribute("data-title") ||
+              el.getAttribute("data-media-id") ||
+              el.getAttribute("data-video-id") ||
+              ""
+          ).trim()
         : ""
     );
     if (own) return own;
@@ -661,6 +668,7 @@
                 element: t.tagName,
                 duration: Number.isFinite(t.duration) ? t.duration : 0,
                 poster: safely(() => t.poster) || "",
+                itemTitle: labelFor(t, src),
                 mime: t.getAttribute && t.getAttribute("type"),
               })
             );

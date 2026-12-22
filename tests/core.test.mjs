@@ -808,8 +808,8 @@ test("the network filter accepts every URL the classifier can classify", async (
     "https://cdn.test/w/three.webm",
     "https://cdn.test/w/four.mkv",
     "https://cdn.test/w/five.mov",
-    "https://cdn.test/w/six.ts",
-    "https://cdn.test/w/seven.m4s",
+    "https://cdn.test/solo/standalone-six.ts",
+    "https://cdn.test/solo/standalone-seven.m4s",
     "https://cdn.test/w/eight.ogv",
     "https://cdn.test/w/nine.flv",
     "https://cdn.test/w/ten.3gp",
@@ -850,7 +850,8 @@ test("the network filter accepts every URL the classifier can classify", async (
   assert.equal(kindOf("master11.m3u8"), KIND.HLS);
   assert.equal(kindOf("stream13.mpd"), KIND.DASH);
   assert.equal(kindOf("song8.flac"), KIND.DIRECT);
-  assert.equal(kindOf("six.ts"), KIND.DIRECT);
+  assert.equal(kindOf("standalone-six.ts"), KIND.DIRECT);
+  assert.equal(kindOf("standalone-seven.m4s"), KIND.DIRECT);
 
   // An extension-less URL is still picked up when the request type or the
   // response header says it is media: the filter is a filter, not the truth.
@@ -862,6 +863,27 @@ test("the network filter accepts every URL the classifier can classify", async (
     "a media-typed request without an extension must still be tracked"
   );
   assert.equal((await scanIn(tabId)).items.find((i) => i.url === mediaUrl).kind, KIND.DIRECT);
+});
+
+test("a segment under a playlist's sub-directory never becomes its own row", async () => {
+  // Regression: `/hls_ts/v0/seg0.ts` sits one level below `/hls_ts/master.m3u8`.
+  // Comparing only the exact directory let live playback requests for segments
+  // create phantom "video" rows (and parked rows on the unavailable shelf).
+  const tabId = 221;
+  observe(tabId, "https://cdn.test/clip/master.m3u8", { contentType: "application/vnd.apple.mpegurl", type: "other" });
+  await settle(15);
+  assert.ok((await scanIn(tabId)).items.some((i) => i.url.endsWith("/clip/master.m3u8")));
+
+  // The nested segment arrives later (hls.js fetching it while playing).
+  observe(tabId, "https://cdn.test/clip/v0/seg0.ts", { contentType: "video/mp2t", type: "other" });
+  await settle(15);
+  const items = (await scanIn(tabId)).items;
+  assert.equal(items.some((i) => i.url.endsWith("/clip/v0/seg0.ts")), false, "the segment is not a row");
+
+  // A standalone .ts with no playlist sibling in its directory or parent is still a row.
+  observe(tabId, "https://other.test/standalone/clip.ts", { contentType: "video/mp2t", type: "other" });
+  await settle(15);
+  assert.ok((await scanIn(tabId)).items.some((i) => i.url === "https://other.test/standalone/clip.ts"));
 });
 
 test("live recording caps round-trip through the settings", async () => {
@@ -1130,4 +1152,147 @@ test("the download folder keeps its nesting and refuses to climb out", () => {
   assert.equal(sanitizeSubfolder(`${"a".repeat(78)}/b`), `${"a".repeat(78)}/b`);
   assert.equal(sanitizeSubfolder(`${"a".repeat(79)}/b`), "a".repeat(79));
   assert.equal(sanitizeSubfolder("x".repeat(200)), "x".repeat(80));
+});
+
+// ===========================================================================
+// Regression tests for the one-click target picker and download stalls
+// ===========================================================================
+
+test("one-click blob download picks the video whose poster id matches, not the newest row", async () => {
+  const tabId = 311;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const posterFor = (id) => `https://img.test/amplify_video_thumb/${id}/img/x.jpg`;
+
+  // Two videos are on the page; video A was fetched first, video B second
+  // (B is therefore newer and would win a naive "newest row" pick).
+  await bgMessage(
+    { type: "DETECTED", url: "https://video.test/amplify_video/1111111111111111111/pl/a.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(20);
+  await bgMessage(
+    { type: "DETECTED", url: "https://video.test/amplify_video/2222222222222222222/pl/b.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(20);
+
+  // User clicks the Download button on video A (poster carries A's id).
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://page.test/",
+      title: "Page",
+      src: "blob:https://page.test/abcdef",
+      poster: posterFor("1111111111111111111"),
+      blobKey: "1111111111111111111",
+      duration: 12,
+    },
+    sender
+  );
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const job = (await jobsIn())[r.jobId];
+  assert.ok(job, "job was persisted");
+  assert.match(job.url, /1111111111111111111/, `expect video A's stream, got ${job.url}`);
+});
+
+test("one-click non-blob download prefers an exact <source> URL the scan knows", async () => {
+  const tabId = 312;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/site/a.mp4", contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/site/b.mp4", contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(20);
+
+  // The element's currentSrc is empty, but a <source> child names a.mp4.
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://page.test/",
+      title: "Page",
+      src: "",
+      sources: ["", "https://cdn.test/site/a.mp4"],
+      poster: "",
+      blobKey: "elA",
+    },
+    sender
+  );
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const job = (await jobsIn())[r.jobId];
+  assert.equal(job.url, "https://cdn.test/site/a.mp4");
+});
+
+test("normalizeUrl keeps selector parameters even when their values look opaque", async () => {
+  const tabId = 313;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const urlA = "https://cdn.test/stream?videoId=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&token=111111111111";
+  const urlB = "https://cdn.test/stream?videoId=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&token=222222222222";
+  await bgMessage({ type: "DETECTED", url: urlA, contentType: "video/mp4", pageUrl: "https://page.test/" }, sender);
+  await bgMessage({ type: "DETECTED", url: urlB, contentType: "video/mp4", pageUrl: "https://page.test/" }, sender);
+  await settle(20);
+  const items = (await scanIn(tabId)).items;
+  assert.equal(items.length, 2, "two different videoIds must stay two rows");
+  assert.equal(items[0].normalized === items[1].normalized, false);
+});
+
+test("a 404 on one segment never strikes through the playlist in the same folder", async () => {
+  const tabId = 314;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/hls/v0/index.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(20);
+  // A stale segment inside the same folder 404s. Previously markUnavailable
+  // matched any row in that directory (the playlist!) and marked it gone.
+  bgStub.events.completed.fire(
+    {
+      tabId,
+      frameId: 0,
+      requestId: "miss-seg-1",
+      url: "https://cdn.test/hls/v0/old-segment.ts",
+      statusCode: 404,
+      type: "other",
+      responseHeaders: [],
+    },
+    ["responseHeaders"]
+  );
+  await settle(20);
+  const item = (await scanIn(tabId)).items.find((i) => i.url.endsWith("index.m3u8"));
+  assert.ok(item, "the playlist row exists");
+  assert.notEqual(item.status, "gone", "one dead segment must not kill the playlist");
+});
+
+test("a segment requested before its playlist response does not become a row", async () => {
+  const tabId = 315;
+  // Segment arrives first (in-flight startup burst), playlist arrives 20ms later.
+  // onBeforeRequest sees the playlist URL immediately, so the sibling check
+  // knows the playlist is on its way.
+  const segReq = { tabId, frameId: 0, requestId: "r-seg-first", url: "https://cdn.test/race/v0/seg0.ts", type: "other" };
+  bgStub.events.beforeRequest.fire(segReq);
+  bgStub.events.beforeRequest.fire({ tabId, frameId: 0, requestId: "r-pl-first", url: "https://cdn.test/race/master.m3u8", type: "other" });
+  bgStub.events.responseStarted.fire({
+    ...segReq,
+    responseHeaders: [{ name: "content-type", value: "video/mp2t" }],
+  });
+  await settle(20);
+  let items = (await scanIn(tabId)).items;
+  assert.equal(items.some((i) => i.url.endsWith("seg0.ts")), false, "segment must not become a row while its playlist is in flight");
+
+  // Playlist response lands: it becomes the one row.
+  bgStub.events.responseStarted.fire({
+    tabId,
+    frameId: 0,
+    requestId: "r-pl-first",
+    url: "https://cdn.test/race/master.m3u8",
+    responseHeaders: [{ name: "content-type", value: "application/vnd.apple.mpegurl" }],
+  });
+  await settle(20);
+  items = (await scanIn(tabId)).items;
+  assert.equal(items.some((i) => i.url.endsWith("master.m3u8")), true);
+  assert.equal(items.filter((i) => i.url.endsWith(".ts")).length, 0);
 });

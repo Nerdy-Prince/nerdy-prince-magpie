@@ -25,6 +25,8 @@ import { ERROR, JobError, STATE } from "../core/job.mjs";
 import { parsePlaylist } from "../core/hls.mjs";
 import { hlsDrmReasons, pickBestVariant, sortByQuality } from "../core/classify.mjs";
 import { makeFilename } from "../core/name.mjs";
+import { convertTsToMp4, isMpegTs } from "../core/ts.mjs";
+import { remuxMp4ToPlain, isFragmentedMp4 } from "../core/mp4.mjs";
 
 const store = createOpfsStore("magpie");
 
@@ -275,7 +277,8 @@ async function runHlsJob(job, url, outName, signal) {
     });
   }
 
-  await finalize(job, outName, ext, result.bytesWritten, signal);
+  const converted = await convertStoredToMp4(outName, plan.format, plan.kind, result.bytesWritten);
+  await finalize(job, outName, converted.ext, converted.bytes, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +356,8 @@ async function runDashJob(job, url, outName, signal) {
     throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${verification.reasons.join("; ")}`);
   }
 
-  await finalize(job, outName, "mp4", result.bytesWritten, signal);
+  const converted = await convertStoredToMp4(outName, "mp4", "video", result.bytesWritten);
+  await finalize(job, outName, converted.ext, converted.bytes, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +444,8 @@ async function runLiveJob(job, url, outName, signal) {
     });
   }
 
-  await finalize(job, outName, outputExt(plan.format, plan.kind), result.bytesWritten, signal);
+  const converted = await convertStoredToMp4(outName, plan.format, plan.kind, result.bytesWritten);
+  await finalize(job, outName, converted.ext, converted.bytes, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -470,7 +475,92 @@ async function runDirectJob(job, url, outName, signal) {
     if (!v.ok) throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`);
   }
 
-  await finalize(job, outName, fmt, result.bytesWritten, signal);
+  const converted = await convertStoredToMp4(outName, fmt, job.kind === "audio" ? "audio" : "video", result.bytesWritten);
+  await finalize(job, outName, converted.ext, converted.bytes, signal);
+}
+
+/**
+ * Convert a stored output to a plain MP4 when its container is not already
+ * one that every player accepts:
+ *
+ *   * MPEG-TS (`ts`) -> plain MP4 via the pure-JS remuxer (H.264/AAC).
+ *   * Fragmented MP4 (`moof` present, e.g. HLS fMP4 / DASH / MediaRecorder's
+ *     MP4) -> plain MP4 with complete sample tables.
+ *
+ * A stream whose codecs cannot be carried (e.g. HEVC in TS) is left untouched
+ * under its original extension rather than failing the job. The remuxed bytes
+ * replace the stored file so previews and re-downloads use the playable copy.
+ */
+async function convertStoredToMp4(outName, format, kind, totalSize) {
+  const fmt = String(format || "").toLowerCase();
+  const originalExt = fmt === "ts" ? "ts" : kind === "audio" ? "m4a" : fmt === "webm" ? "webm" : fmt === "mkv" ? "mkv" : "mp4";
+  // Only containers we can rewrite need reading at all.
+  if (!["ts", "mpegts", "m2ts", "mp4", "m4v", "mov"].includes(fmt)) {
+    return { ext: originalExt, bytes: totalSize };
+  }
+
+  // Peek at the opening bytes first so a plain MP4 — the overwhelmingly common
+  // direct download — does not have to load the entire multi-GB file into RAM
+  // just to be told it needs no conversion.
+  let raw;
+  try {
+    const h = await store.open(outName);
+    try {
+      const total = Math.min(Number(totalSize) || h.size || 0, 1 * 1024 * 1024);
+      if (typeof h.readRange === "function" && total > 0) {
+        const head = await h.readRange(0, total);
+        const looksTs = isMpegTs(head);
+        const looksMp4 = !looksTs && head.length >= 12 && String.fromCharCode(head[4], head[5], head[6], head[7]) === "ftyp";
+        if (looksMp4 && !isFragmentedMp4(head)) {
+          // A plain, non-fragmented MP4 is already playable everywhere.
+          return { ext: originalExt, bytes: totalSize };
+        }
+        if (!looksTs && !looksMp4) {
+          return { ext: originalExt, bytes: totalSize };
+        }
+      }
+      raw = await h.readAll();
+    } finally {
+      await h.close().catch(() => {});
+    }
+  } catch {
+    return { ext: originalExt, bytes: totalSize };
+  }
+  if (!raw || !raw.length) return { ext: originalExt, bytes: totalSize };
+
+  // Sniff by content first: a server can mislabel a TS as .mp4 or vice versa.
+  const looksTs = isMpegTs(raw);
+  const looksMp4 = !looksTs && raw.length >= 12 && String.fromCharCode(raw[4], raw[5], raw[6], raw[7]) === "ftyp";
+
+  let converted = null;
+  try {
+    if (looksTs) {
+      converted = convertTsToMp4(raw).bytes;
+    } else if (looksMp4 && isFragmentedMp4(raw)) {
+      converted = remuxMp4ToPlain(raw);
+    }
+  } catch (e) {
+    console.warn("[magpie] container conversion skipped:", (e && e.message) || e);
+    converted = null;
+  }
+
+  if (!converted || !converted.length) {
+    return { ext: originalExt, bytes: totalSize };
+  }
+  try {
+    const h = await store.open(outName);
+    try {
+      if (typeof h.truncateTo === "function") await h.truncateTo(0);
+      else await h.truncate();
+      await h.append(converted);
+    } finally {
+      await h.close().catch(() => {});
+    }
+    return { ext: "mp4", bytes: converted.byteLength };
+  } catch (e) {
+    console.warn("[magpie] container conversion could not be stored:", (e && e.message) || e);
+    return { ext: originalExt, bytes: totalSize };
+  }
 }
 
 async function readOut(name) {
@@ -605,6 +695,43 @@ async function captureClose(job) {
   }
 
   progress(job.id, { state: STATE.FINALIZING, bytes: entry.bytes });
+  const fmt = job.format === "mp4" ? "mp4" : "webm";
+  // A MediaRecorder MP4 is fragmented (`moof` boxes) — rewrite it to a plain
+  // MP4 so every player accepts it. A WebM capture is kept as-is.
+  let outBytes = entry.bytes;
+  let outFormat = fmt;
+  if (fmt === "mp4") {
+    try {
+      // Only a fragmented MP4 needs rewriting: peek at the opening bytes so a
+      // large recording is not read into memory just to be told it is plain.
+      const h0 = await store.open(entry.name);
+      let head = null;
+      try {
+        if (typeof h0.readRange === "function") head = await h0.readRange(0, Math.min(entry.bytes, 1024 * 1024));
+      } finally {
+        await h0.close().catch(() => {});
+      }
+      if (head && head.length && isFragmentedMp4(head)) {
+        const raw = await readOut(entry.name);
+        if (raw && raw.length && isFragmentedMp4(raw)) {
+          const plain = remuxMp4ToPlain(raw);
+          if (plain && plain.length) {
+            const h2 = await store.open(entry.name);
+            try {
+              if (typeof h2.truncateTo === "function") await h2.truncateTo(0);
+              else await h2.truncate();
+              await h2.append(plain);
+            } finally {
+              await h2.close().catch(() => {});
+            }
+            outBytes = plain.byteLength;
+          }
+        }
+      }
+    } catch (e) {
+      console.warn("[magpie] capture remux skipped:", (e && e.message) || e);
+    }
+  }
   const h = await store.open(entry.name);
   let file;
   try {
@@ -612,21 +739,20 @@ async function captureClose(job) {
   } finally {
     await h.close().catch(() => {});
   }
-  const format = job.format === "mp4" ? "mp4" : "webm";
-  const mime = mimeForExt(format);
+  const mime = mimeForExt(outFormat);
   const blob = file.slice(0, file.size, mime);
   const blobUrl = URL.createObjectURL(blob);
-  const filename = makeFilename(job.title, format);
+  const filename = makeFilename(job.title, outFormat);
 
   emit("JOB_READY_TO_SAVE", {
     jobId: job.id,
     blobUrl,
     filename,
-    bytes: entry.bytes,
-    format,
+    bytes: outBytes || file.size,
+    format: outFormat,
     mime,
   });
-  return { ok: true, format, bytes: entry.bytes };
+  return { ok: true, format: outFormat, bytes: outBytes || file.size };
 }
 
 // ---------------------------------------------------------------------------

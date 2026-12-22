@@ -67,8 +67,14 @@ const PEEK_SEGMENTS = 2;
 const MONTAGE_SCENES = 4;
 /** A row is withheld until its preview image exists. This is the backstop that
  *  gives up on a picture that never arrives: the row is then parked on the
- *  "unavailable" shelf rather than hidden forever. */
-const PREVIEW_GATE_MS = 12000;
+ *  "unavailable" shelf rather than hidden forever. It is slightly longer than
+ *  the grab's own deadline so a running grab parks itself with the real reason
+ *  instead of being moved mid-flight. */
+const PREVIEW_GATE_MS = 8500;
+/** Deadline for one thumbnail grab, including localizing a remote playlist.
+ *  A grab that cannot produce a frame in this window is abandoned so the next
+ *  queued item can start. */
+const THUMB_GRAB_MS = 8000;
 /** How many times a parked (preview-failed) source is re-grabbed before it is
  *  left alone: enough to notice a URL that came back to life, few enough never
  *  to hammer a genuinely dead one. */
@@ -895,7 +901,6 @@ function updateItemRow(row, item) {
   paintPeekTile(row);
   queueVariants(row);
   queueThumb(item);
-  paintPeekTile(row);
 }
 
 function isHiddenKind(kind) {
@@ -1136,14 +1141,22 @@ function queueVariants(row) {
   pumpVariants();
 }
 
+let variantActive = 0;
+const VARIANT_CONCURRENCY = 3;
 function pumpVariants() {
-  if (variantPump || !variantQueue.length) return;
-  variantPump = setTimeout(async () => {
+  if (variantPump || variantActive >= VARIANT_CONCURRENCY || !variantQueue.length) return;
+  variantPump = setTimeout(() => {
     variantPump = 0;
-    const row = variantQueue.shift();
-    if (row && row.li.isConnected && !row.variantState) await ensureVariants(row);
-    pumpVariants();
-  }, 60);
+    while (variantActive < VARIANT_CONCURRENCY && variantQueue.length) {
+      const row = variantQueue.shift();
+      if (!row || !row.li.isConnected || row.variantState) continue;
+      variantActive += 1;
+      void ensureVariants(row).finally(() => {
+        variantActive -= 1;
+        pumpVariants();
+      });
+    }
+  }, 20);
 }
 
 function ensureVariants(row) {
@@ -1397,6 +1410,11 @@ function parkPreview(rowOrItem) {
   const item = rowOrItem && rowOrItem.item ? rowOrItem.item : rowOrItem;
   if (!item) return;
   const key = itemKey(item);
+  const timer = previewGateTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    previewGateTimers.delete(key);
+  }
   if (revealedKeys.has(key) || parkedKeys.has(key)) return;
   parkedKeys.add(key);
   paintItemsSoon();
@@ -1463,49 +1481,54 @@ function queueThumb(item) {
     if (attempts >= PREVIEW_MAX_ATTEMPTS || Date.now() < dueAt) return;
   }
   if (prepStates.get(key) === "queued" || prepStates.get(key) === "grabbing") return;
-  // Arm the backstop: if no frame arrives in time the row is parked.
-  armPreviewGate(item);
+  // The gate timer is armed when the grab actually starts (see pumpPrep), so an
+  // item waiting its turn in the queue is not parked before it was even tried.
   prepStates.set(key, "queued");
   prepQueue.push(item);
   pumpPrep();
 }
 
 /**
- * The preview grab queue. One frame at a time (a metered connection), fed by
+ * The preview grab queue. Several frames are fetched at once (bounded), fed by
  * every listable item, because a gated row has no DOM to observe: the picture
- * is fetched first and only then does the row appear.
+ * is fetched first and only then does the row appear. Grabbing them in parallel
+ * is what keeps a fresh scan from trickling in one row every few seconds.
  */
 const prepQueue = [];
 const prepStates = new Map(); // key -> "queued" | "grabbing" | "done"
 let prepPump = 0;
 let prepActive = 0;
-const PREP_CONCURRENCY = 1;
+const PREP_CONCURRENCY = 4;
 
 function pumpPrep() {
   if (prepPump || prepActive >= PREP_CONCURRENCY || !prepQueue.length) return;
+  // Launch as many grabs as there are free slots (a loop, not one per timer).
   prepPump = setTimeout(async () => {
     prepPump = 0;
-    const item = prepQueue.shift();
-    if (!item) {
-      pumpPrep();
-      return;
+    while (prepActive < PREP_CONCURRENCY && prepQueue.length) {
+      const item = prepQueue.shift();
+      const key = itemKey(item);
+      if (revealedKeys.has(key) || previewPosterOf(key)) {
+        prepStates.set(key, "done");
+        continue;
+      }
+      prepActive += 1;
+      prepStates.set(key, "grabbing");
+      // Arm the backstop now that this grab owns a slot: if no frame arrives in
+      // time the row is parked rather than withheld forever.
+      armPreviewGate(item);
+      void (async () => {
+        try {
+          await grabThumb(item);
+        } finally {
+          prepActive -= 1;
+          prepStates.set(key, "done");
+          pumpPrep();
+        }
+      })();
     }
-    const key = itemKey(item);
-    if (revealedKeys.has(key) || previewPosterOf(key)) {
-      prepStates.set(key, "done");
-      pumpPrep();
-      return;
-    }
-    prepActive += 1;
-    prepStates.set(key, "grabbing");
-    try {
-      await grabThumb(item);
-    } finally {
-      prepActive -= 1;
-      prepStates.set(key, "done");
-      pumpPrep();
-    }
-  }, 60);
+    if (prepActive < PREP_CONCURRENCY && prepQueue.length) pumpPrep();
+  }, 25);
 }
 
 /** Grab one frame for an item and cache it. Bounded and self-aborting. */
@@ -1521,7 +1544,7 @@ async function grabThumb(item) {
   const timeout = setTimeout(() => {
     live = false;
     ctrl.abort();
-  }, 15000);
+  }, THUMB_GRAB_MS);
 
   const video = document.createElement("video");
   video.muted = true;
@@ -1557,7 +1580,10 @@ async function grabThumb(item) {
     if (!attached) {
       const kind = kindOf(item);
       if (kind === "hls") {
-        const local = await lzLocalHls(ctx, item.url, 0, true);
+        // A row thumbnail only needs one frame: take the opening segment
+        // rather than the four-scene hover montage, so the row appears sooner
+        // and uses less data.
+        const local = await lzLocalHls(ctx, item.url, 0, false, 1);
         if (local) {
           attachThumbHls(video, local, ctx);
           attached = true;
@@ -1582,8 +1608,8 @@ async function grabThumb(item) {
     // the load; play() forces the decode, and the short settle lets currentSrc
     // resolve before a frame is asked for.
     video.play().catch(() => {});
-    await new Promise((r) => setTimeout(r, 300));
-    await waitCanPlay(video, 5000);
+    await new Promise((r) => setTimeout(r, 60));
+    await waitCanPlay(video, 3000);
     const url = await grabFrame(video, 1.5);
     if (url) setPreviewPoster(item, url);
   } catch (e) {
@@ -2306,24 +2332,59 @@ async function peekLoad(row, source, media, token) {
   return true;
 }
 
+/** Ceiling for one preview/preview-segment fetch, so a stalled host cannot hold a slot. */
+const LZ_FETCH_TIMEOUT_MS = 6000;
+
 /** Plain request first, credentials only when the host insists — the same rule
  *  the downloader follows, so a grab cannot leak anything the download does not
  *  already send. `ctx` carries the AbortController and the live token of the
  *  consumer (a peek, or the thumbnail queue). */
 async function lzFetch(ctx, url, options) {
   const opts = options || {};
+  const timeoutMs = num(opts.timeoutMs) || LZ_FETCH_TIMEOUT_MS;
+  // A per-request timeout: a host that accepts the TCP connection and then goes
+  // silent would otherwise hold a thumbnail/peek slot until the whole grab
+  // deadline, making the list trickle in.
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = 0;
+  let outerAbort = null;
+  if (ctx.ctrl && ctx.ctrl.signal) {
+    if (ctx.ctrl.signal.aborted) {
+      const e = new Error("aborted");
+      e.name = "AbortError";
+      throw e;
+    }
+    outerAbort = () => ac && ac.abort();
+    ctx.ctrl.signal.addEventListener("abort", outerAbort, { once: true });
+  }
+  const outer = ctx.ctrl ? ctx.ctrl.signal : null;
+  let signal = outer;
+  if (ac) {
+    timer = setTimeout(() => ac.abort(), timeoutMs);
+    signal = outer && typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([outer, ac.signal])
+      : ac.signal;
+  }
   const init = {
     cache: "default",
     credentials: "omit",
     redirect: "follow",
-    signal: ctx.ctrl ? ctx.ctrl.signal : undefined,
+    signal: signal || undefined,
   };
   if (opts.range) init.headers = { Range: opts.range };
-  let res = await fetch(url, init);
-  if (res.status === 401 || res.status === 403) {
-    res = await fetch(url, { ...init, credentials: "include" });
+  try {
+    let res = await fetch(url, init);
+    if (res.status === 401 || res.status === 403) {
+      init.credentials = "include";
+      res = await fetch(url, init);
+    }
+    return res;
+  } finally {
+    clearTimeout(timer);
+    if (outerAbort && ctx.ctrl && ctx.ctrl.signal) {
+      ctx.ctrl.signal.removeEventListener("abort", outerAbort);
+    }
   }
-  return res;
 }
 
 /** Pull a body into a blob, never exceeding `cap` bytes: a grab must not be
@@ -2432,7 +2493,7 @@ function spacedSegments(segments, count) {
  *  playlist, as a local VOD playlist. Returns "" when the stream cannot be
  *  localized this way (encrypted, no hls.js, no segments) so the caller can
  *  fall back to the remote URL. */
-async function lzLocalHls(ctx, url, depth, montage) {
+async function lzLocalHls(ctx, url, depth, montage, segmentsWanted = PEEK_SEGMENTS) {
   if ((depth || 0) > 2) return "";
   if (!window.Hls || (window.Hls.isSupported && !window.Hls.isSupported())) return "";
   const text = await lzText(ctx, url);
@@ -2453,18 +2514,19 @@ async function lzLocalHls(ctx, url, depth, montage) {
     for (const variant of variants) {
       if (num(variant.bandwidth) > num(best.bandwidth)) best = variant;
     }
-    return lzLocalHls(ctx, best.uri, (depth || 0) + 1, montage);
+    return lzLocalHls(ctx, best.uri, (depth || 0) + 1, montage, segmentsWanted);
   }
 
   // Encrypted segments need the key dance; the remote path still handles them.
   if (playlist.keys && playlist.keys.length) return "";
   const segments = (playlist.segments || []).filter((segment) => segment && segment.uri);
   if (!segments.length) return "";
+  const headCount = Math.max(1, Math.round(num(segmentsWanted) || PEEK_SEGMENTS));
   const wanted = playlist.isLive
-    ? segments.slice(-PEEK_SEGMENTS)
+    ? segments.slice(-headCount)
     : montage
       ? spacedSegments(segments, MONTAGE_SCENES)
-      : segments.slice(0, PEEK_SEGMENTS);
+      : segments.slice(0, headCount);
 
   const body = [
     "#EXTM3U",
@@ -2479,6 +2541,10 @@ async function lzLocalHls(ctx, url, depth, montage) {
     if (!initUrl) return "";
     body.push(`#EXT-X-MAP:URI="${initUrl}"`);
   }
+  // Fetch the wanted segments concurrently (bounded) instead of one by one:
+  // a 4-scene montage used to be four sequential round trips, which made a
+  // hover or thumbnail feel stuck for seconds on a slow link.
+  const segmentPlans = [];
   let cursor = 0;
   for (const segment of wanted) {
     let range = "";
@@ -2488,11 +2554,28 @@ async function lzLocalHls(ctx, url, depth, montage) {
       range = parsed.header;
       cursor = parsed.end + 1;
     }
-    const segmentUrl = await lzSegmentUrl(ctx, segment.uri, range);
-    if (!ctx.alive()) return "";
-    if (!segmentUrl) return "";
-    body.push(`#EXTINF:${(num(segment.duration) || 1).toFixed(3)},`);
-    body.push(segmentUrl);
+    segmentPlans.push({ segment, range });
+  }
+  const fetched = new Array(segmentPlans.length).fill("");
+  let nextIdx = 0;
+  const workers = Math.min(4, segmentPlans.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      for (;;) {
+        const idx = nextIdx++;
+        if (idx >= segmentPlans.length) return;
+        if (!ctx.alive()) return;
+        const { segment, range } = segmentPlans[idx];
+        fetched[idx] = await lzSegmentUrl(ctx, segment.uri, range);
+      }
+    })
+  );
+  if (!ctx.alive()) return "";
+  for (let i = 0; i < segmentPlans.length; i++) {
+    const u = fetched[i];
+    if (!u) return "";
+    body.push(`#EXTINF:${(num(segmentPlans[i].segment.duration) || 1).toFixed(3)},`);
+    body.push(u);
   }
   body.push("#EXT-X-ENDLIST", "");
   const blobUrl = URL.createObjectURL(new Blob([body.join("\n")], { type: "application/vnd.apple.mpegurl" }));

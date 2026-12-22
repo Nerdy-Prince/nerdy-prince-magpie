@@ -549,19 +549,83 @@
   // One-click Download
   // -------------------------------------------------------------------------
 
+  /**
+   * A stable identifier for THIS element that outlives navigation inside an SPA.
+   *
+   * A `blob:` src is a page-local handle, so it tells the service worker
+   * nothing about which player is which on a feed with several videos. Media
+   * ids in the poster URL (Twitter's `amplify_video_thumb/2130335…/img/…`),
+   * the element's own title/data attributes, or an id we stamp on the element
+   * itself give the background a way to resolve the clicked player's own
+   * stream instead of guessing among the tab's rows.
+   */
+  function blobKeyOf(video) {
+    try {
+      const poster = video.poster || video.getAttribute("poster") || "";
+      const m = /(\d{8,})/.exec(poster);
+      if (m) return m[1];
+      const attrs =
+        (video.getAttribute("data-title") || "") +
+        " " +
+        (video.getAttribute("title") || "") +
+        " " +
+        (video.getAttribute("aria-label") || "") +
+        " " +
+        (video.getAttribute("data-media-id") || "") +
+        " " +
+        (video.getAttribute("data-video-id") || "");
+      const t = /(\d{8,})/.exec(attrs);
+      if (t) return t[1];
+      if (!video.dataset.npMagpieKey) {
+        video.dataset.npMagpieKey = `v${Math.random().toString(36).slice(2, 10)}`;
+      }
+      return video.dataset.npMagpieKey;
+    } catch {
+      return "";
+    }
+  }
+
   async function startDownload(entry) {
     const v = entry.video;
     const btn = entry.dl;
+    // A double-click must not launch two jobs for one click; the button stays
+    // busy until the service worker answers.
+    if (btn.getAttribute("data-busy") === "1") return;
     btn.setAttribute("data-busy", "1");
-    const reply = await send({
-      type: "OVERLAY_DOWNLOAD",
-      pageUrl: location.href,
-      title: document.title || "",
-      src: v.currentSrc || v.src || "",
-      poster: v.poster || "",
-      duration: Number.isFinite(v.duration) ? v.duration : 0,
-    });
-    btn.removeAttribute("data-busy");
+    const sources = [];
+    try {
+      const cur = v.currentSrc || v.src || "";
+      if (cur) sources.push(cur);
+      for (const el of v.querySelectorAll("source")) {
+        const u = el.src || el.getAttribute("src") || "";
+        if (u && !sources.includes(u)) sources.push(u);
+      }
+    } catch {
+      /* ignore */
+    }
+    let reply;
+    try {
+      reply = await send({
+        type: "OVERLAY_DOWNLOAD",
+        pageUrl: location.href,
+        title: document.title || "",
+        itemTitle:
+          (v.getAttribute &&
+            (v.getAttribute("title") ||
+              v.getAttribute("aria-label") ||
+              v.getAttribute("data-title") ||
+              v.getAttribute("data-media-id") ||
+              v.getAttribute("data-video-id"))) ||
+          "",
+        src: v.currentSrc || v.src || "",
+        sources,
+        poster: v.poster || "",
+        blobKey: blobKeyOf(v),
+        duration: Number.isFinite(v.duration) ? v.duration : 0,
+      });
+    } finally {
+      btn.removeAttribute("data-busy");
+    }
     if (reply && reply.ok) {
       entry.say(reply.live ? "ضبط زنده در پنل شروع شد" : "دانلود در پنل آغاز شد");
     } else {
@@ -578,9 +642,18 @@
     // audio track makes MediaRecorder refuse to start (or error immediately).
     // A YouTube element, for instance, exposes video only. So the mime is chosen
     // from the tracks that actually exist.
-    const opts = hasAudio
-      ? ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4"]
-      : ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"];
+    //
+    // Prefer MP4 (H.264 + Opus) when the browser can record it: the result is a
+    // single `.mp4` file playable everywhere. Note we name the video codec
+    // explicitly — plain `"video/mp4"` makes Chromium pick VP9-in-MP4, which
+    // most players cannot open. WebM remains the fallback.
+    const mp4 = hasAudio
+      ? ["video/mp4;codecs=avc1.42E01E,opus", "video/mp4;codecs=avc1.42E01E,mp4a.40.2"]
+      : ["video/mp4;codecs=avc1.42E01E"];
+    const webm = hasAudio
+      ? ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
+      : ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+    const opts = [...mp4, ...webm, "video/mp4"];
     for (const mime of opts) {
       try {
         if (window.MediaRecorder && MediaRecorder.isTypeSupported(mime)) return mime;

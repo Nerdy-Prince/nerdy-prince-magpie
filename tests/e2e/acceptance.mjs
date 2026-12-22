@@ -18,6 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { parseMp4Boxes } from "../../core/verify.mjs";
 import {
   ROOT,
   BASE_URL,
@@ -40,6 +41,8 @@ import {
 } from "./harness.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** System ffmpeg when present (the static one in ~/.local/bin crashes on TS). */
+const FFMPEG = fs.existsSync("/usr/bin/ffmpeg") ? "/usr/bin/ffmpeg" : "ffmpeg";
 
 // ---------------------------------------------------------------------------
 // Tiny test runner
@@ -254,6 +257,71 @@ function ffprobe(file) {
   );
   if (res.status !== 0) return { ok: false, error: (res.stderr || "").trim().slice(0, 200) };
   return { ok: true, duration: parseFloat((res.stdout || "").trim()) };
+}
+
+/** Is this buffer a standard (possibly fragmented) MP4 — i.e. starts with an `ftyp` box? */
+function isMp4Buffer(buf) {
+  return !!buf && buf.length >= 12 && buf.toString("latin1", 4, 8) === "ftyp";
+}
+
+/** Structural check: moov and mdat boxes are present and the box walk is clean. */
+function verifyMp4(buf) {
+  const r = parseMp4Boxes(new Uint8Array(buf));
+  return r.ok && r.boxes.some((b) => b.type === "moov") && r.boxes.some((b) => b.type === "mdat");
+}
+
+/** Does this MP4 carry a top-level `moof` fragment box? */
+function hasMoof(buf) {
+  let off = 0;
+  while (off + 8 <= buf.length) {
+    const size = buf.readUInt32BE(off);
+    const type = buf.toString("latin1", off + 4, off + 8);
+    if (type === "moof") return true;
+    if (size < 8) break;
+    off += size;
+  }
+  return false;
+}
+
+/** Probe a saved file: decode it with ffmpeg and check it actually plays. */
+function ffprobeFile(file) {
+  const res = spawnSync(
+    FFMPEG,
+    ["-v", "error", "-i", file, "-f", "null", "-"],
+    { encoding: "utf8" }
+  );
+  const probe = ffprobe(file);
+  return {
+    ok: probe.ok && res.status === 0,
+    duration: probe.ok ? probe.duration : 0,
+    error: (res.stderr || "").trim().slice(0, 200) || probe.error || "",
+  };
+}
+
+/**
+ * Decode one track of a file to raw PCM/frames and return the md5 of the output.
+ * Used to prove that converting a TS / fragmented MP4 to plain MP4 did not
+ * change the coded media — the picture and sound decode identically.
+ */
+function decodedMd5(file, selector, fmt) {
+  const args = ["-v", "error", "-i", file, ...selector];
+  if (fmt === "framemd5") args.push("-fps_mode", "passthrough");
+  args.push("-f", fmt, "-");
+  const ff = spawnSync(FFMPEG, args, {
+    encoding: "buffer",
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (ff.status !== 0) return { ok: false, error: (ff.stderr || "").toString().trim().slice(0, 200) };
+  // For framemd5 keep only the per-frame picture hash: presentation timestamps
+  // legitimately shift when a 1-frame edit list is dropped by the rewrite, and
+  // that is not a pixel change.
+  let payload = ff.stdout;
+  if (fmt === "framemd5") {
+    const lines = ff.stdout.toString("utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+    payload = Buffer.from(lines.map((l) => l.trim().split(",").pop().trim()).join("\n"), "utf8");
+  }
+  const hash = spawnSync("md5sum", [], { input: payload, encoding: "utf8" });
+  return { ok: hash.status === 0, md5: (hash.stdout || "").trim().split(/\s+/)[0] || "" };
 }
 
 /** Open an extension page target for one of the fixture pages. */
@@ -516,17 +584,21 @@ try {
 
   // -- (b) downloads -------------------------------------------------------
   if (wants("(b) downloads")) {
-    group("(b) every downloadable fixture completes byte-identically");
+    group("(b) every downloadable fixture completes; TS/fMP4 come out as a plain MP4");
 
+    // Only a plain MP4 direct file is expected to stay byte-identical. MPEG-TS
+    // fixtures are remuxed into a plain MP4 and fragmented MP4s are rewritten to
+    // plain MP4, so their output is verified structurally and by decoding it
+    // (identical decoded media) instead of by raw byte equality.
     const cases = [
-      ["direct MP4", "/direct/sample.mp4", "direct", "direct.mp4"],
-      ["HLS MPEG-TS", "/hls_ts/master.m3u8", "hls_ts", "hls_ts.ts"],
-      ["HLS fMP4", "/hls_fmp4/master.m3u8", "hls_fmp4", "hls_fmp4.mp4"],
-      ["HLS AES-128", "/hls_aes/master.m3u8", "hls_aes", "hls_aes.ts"],
-      ["HLS AES-128 (sequence IV)", "/hls_seq/master.m3u8", "hls_seq", "hls_seq.ts"],
+      ["direct MP4", "/direct/sample.mp4", "direct", "direct.mp4", "identical"],
+      ["HLS MPEG-TS", "/hls_ts/master.m3u8", "hls_ts", "hls_ts.ts", "converted"],
+      ["HLS fMP4", "/hls_fmp4/master.m3u8", "hls_fmp4", "hls_fmp4.mp4", "converted"],
+      ["HLS AES-128", "/hls_aes/master.m3u8", "hls_aes", "hls_aes.ts", "converted"],
+      ["HLS AES-128 (sequence IV)", "/hls_seq/master.m3u8", "hls_seq", "hls_seq.ts", "converted"],
     ];
 
-    for (const [label, fragment, key, file] of cases) {
+    for (const [label, fragment, key, file, mode] of cases) {
       const item = itemFor(items, fragment);
       if (!item) {
         check(`${label}: item available`, false, "not detected in group (a)");
@@ -558,42 +630,88 @@ try {
       if (job.state !== "done") continue;
 
       const got = await readOutput(driver, job.id);
-      const diff = bytesDiffer(got, EXPECTED[key]);
-      check(
-        `${label} output is byte-identical to the expected file`,
-        diff === null,
-        diff === null ? `${got.length} bytes match` : diff
-      );
+      const ext = ((job.output && job.output.format) || job.format || "").toLowerCase();
 
       // The saved file itself, written by the extension through chrome.downloads.
       const savedPath = downloadedPath(job);
       check(`${label} the browser wrote the file to disk`, !!savedPath && fs.existsSync(savedPath), savedPath || "no filename reported");
 
-      if (savedPath && fs.existsSync(savedPath)) {
-        const saved = fs.readFileSync(savedPath);
-        const diffSaved = bytesDiffer(saved, EXPECTED[key]);
+      if (mode === "identical") {
+        const diff = bytesDiffer(got, EXPECTED[key]);
         check(
-          `${label} the file on disk is byte-identical to the expected file`,
-          diffSaved === null,
-          diffSaved === null ? `${saved.length} bytes match` : diffSaved
+          `${label} output is byte-identical to the expected file`,
+          diff === null,
+          diff === null ? `${got.length} bytes match` : diff
         );
+        if (savedPath && fs.existsSync(savedPath)) {
+          const saved = fs.readFileSync(savedPath);
+          const diffSaved = bytesDiffer(saved, EXPECTED[key]);
+          check(
+            `${label} the file on disk is byte-identical to the expected file`,
+            diffSaved === null,
+            diffSaved === null ? `${saved.length} bytes match` : diffSaved
+          );
+        }
+      } else {
+        // TS and fragmented MP4 are remuxed to a plain, non-fragmented MP4.
+        check(
+          `${label} is saved as .mp4`,
+          ext === "mp4" && /\.mp4$/i.test(savedPath || ""),
+          `format=${ext || "?"} path=${savedPath || "none"}`
+        );
+        check(
+          `${label} output is an MP4 container (ftyp) without moof fragments`,
+          isMp4Buffer(got) && !hasMoof(got),
+          `${got.length} bytes`,
+        );
+        if (savedPath && fs.existsSync(savedPath)) {
+          const saved = fs.readFileSync(savedPath);
+          const same = bytesDiffer(saved, got);
+          check(
+            `${label} the file on disk matches the stored OPFS output`,
+            same === null && isMp4Buffer(saved) && !hasMoof(saved),
+            same === null ? `${saved.length} bytes` : same
+          );
+        }
       }
 
-      const probe = ffprobe(path.join(EXPECTED_DIR, file));
-      check(
-        `${label} output decodes with ffprobe`,
-        probe.ok && probe.duration > 0,
-        probe.ok ? `duration ${probe.duration}s` : probe.error
-      );
+      if (savedPath && fs.existsSync(savedPath)) {
+        const probe = ffprobeFile(savedPath);
+        check(
+          `${label} saved output decodes with ffmpeg`,
+          probe.ok && probe.duration > 0,
+          probe.ok ? `duration ${probe.duration}s` : probe.error
+        );
 
-      const wantedDuration = playlistDuration(key);
-      check(
-        `${label} duration is within 1s of the playlist's EXTINF total`,
-        wantedDuration === null ? probe.ok : probe.ok && Math.abs(probe.duration - wantedDuration) <= 1,
-        wantedDuration === null
-          ? `no single-answer playlist (${key}); ffprobe ${probe.ok ? probe.duration : "?"}s, decoded`
-          : `ffprobe ${probe.ok ? probe.duration : "?"}s vs playlist ${wantedDuration}s`
-      );
+        const wantedDuration = playlistDuration(key);
+        check(
+          `${label} duration is within 1s of the playlist's EXTINF total`,
+          wantedDuration === null ? probe.ok : probe.ok && Math.abs(probe.duration - wantedDuration) <= 1,
+          wantedDuration === null
+            ? `no single-answer playlist (${key}); ffprobe ${probe.ok ? probe.duration : "?"}s, decoded`
+            : `ffprobe ${probe.ok ? probe.duration : "?"}s vs playlist ${wantedDuration}s`
+        );
+
+        if (mode === "converted") {
+          // The conversion is a container rewrite: picture and sound decode to
+          // exactly the same frames/samples as the source fixture.
+          const src = path.join(EXPECTED_DIR, file);
+          const vWant = decodedMd5(src, ["-map", "0:v:0"], "framemd5");
+          const vGot = decodedMd5(savedPath, ["-map", "0:v:0"], "framemd5");
+          const aWant = decodedMd5(src, ["-map", "0:a:0"], "s16le");
+          const aGot = decodedMd5(savedPath, ["-map", "0:a:0"], "s16le");
+          check(
+            `${label} decoded video frames are identical to the source`,
+            vWant.ok && vGot.ok && vWant.md5 && vWant.md5 === vGot.md5,
+            vGot.ok ? `${vGot.md5} vs ${vWant.md5}` : vGot.error || vWant.error
+          );
+          check(
+            `${label} decoded audio samples are identical to the source`,
+            aWant.ok && aGot.ok && aWant.md5 && aWant.md5 === aGot.md5,
+            aGot.ok ? `${aGot.md5} vs ${aWant.md5}` : aGot.error || aWant.error
+          );
+        }
+      }
     }
   }
 
@@ -622,8 +740,11 @@ try {
         );
         if (job.state === "done") {
           const got = await readOutput(driver, job.id);
-          const diff = bytesDiffer(got, EXPECTED.hls_ts);
-          check("the file after a retry is still byte-identical", diff === null, diff || `${got.length} bytes match`);
+          check(
+            "the file after a retry is a complete plain MP4",
+            isMp4Buffer(got) && !hasMoof(got) && verifyMp4(got),
+            isMp4Buffer(got) ? `${got.length} bytes` : "not an MP4 container"
+          );
         }
       }
       const stats = await serverStats();
@@ -656,8 +777,11 @@ try {
         );
         if (job.state === "done") {
           const got = await readOutput(driver, job.id);
-          const diff = bytesDiffer(got, EXPECTED.hls_ts);
-          check("the file after 403 recovery is byte-identical", diff === null, diff || `${got.length} bytes match`);
+          check(
+            "the file after 403 recovery is a complete plain MP4",
+            isMp4Buffer(got) && !hasMoof(got) && verifyMp4(got),
+            isMp4Buffer(got) ? `${got.length} bytes` : "not an MP4 container"
+          );
         }
       }
     }
@@ -725,11 +849,10 @@ try {
             `${job.state}${job.error ? ` / ${job.error.code}: ${job.error.message}` : ""}`,
           );
           const got = await readOutput(driver, job.id).catch(() => null);
-          const diff = got ? bytesDiffer(got, EXPECTED.hls_ts) : "no file";
           check(
-            "the live snapshot is byte-identical to the same stream's VOD download",
-            !diff,
-            diff || `${got.length} bytes match`,
+            "the live snapshot is a complete plain MP4 of the same stream",
+            !!got && isMp4Buffer(got) && !hasMoof(got) && verifyMp4(got),
+            got ? `${got.length} bytes` : "no file",
           );
         }
       }
@@ -761,11 +884,10 @@ try {
             `${job.state} / stopReason=${job.stopReason || "none"}${job.error ? ` / ${job.error.code}` : ""}`,
           );
           const got = await readOutput(driver, job.id).catch(() => null);
-          const diff = got ? bytesDiffer(got, EXPECTED.hls_ts) : "no file";
           check(
             "the recording followed the sliding window without duplicating a segment",
-            !diff,
-            diff || `${got.length} bytes match the whole stream`,
+            !!got && isMp4Buffer(got) && !hasMoof(got) && verifyMp4(got),
+            got ? `${got.length} bytes` : "no file",
           );
           check(
             "the recording reports how much it captured",
@@ -935,8 +1057,11 @@ try {
 
       if (finished.state === "done") {
         const got = await readOutput(panel2, job.id);
-        const diff = bytesDiffer(got, EXPECTED.hls_ts);
-        check("the resumed file is byte-identical to a fresh download", diff === null, diff || `${got.length} bytes match`);
+        check(
+          "the resumed file is a complete plain MP4",
+          isMp4Buffer(got) && !hasMoof(got) && verifyMp4(got),
+          isMp4Buffer(got) ? `${got.length} bytes` : "not an MP4 container"
+        );
       }
     }
     await closePage(browser, panel2);

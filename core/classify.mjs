@@ -111,11 +111,17 @@ export function isAudioOnlyExt(ext) {
 /**
  * Classify by URL first, then by Content-Type. Returns an object with `kind`
  * and the reason, so failures can be explained rather than guessed at.
+ *
+ * A Content-Type that names a transport stream (`video/mp2t`) overrides a
+ * misleading file extension: HLS CDNs routinely serve segment streams from
+ * URLs whose path ends in `.mp4`. The bytes are MPEG-TS, and the downloader
+ * must treat them as such (and convert them) instead of saving a `.mp4` that
+ * is really a transport stream.
  */
 export function classify({ url = "", contentType = "" } = {}) {
   const p = pathOf(url);
   const ext = extOf(url);
-  const ct = String(contentType).split(";")[0].trim();
+  const ct = String(contentType).split(";")[0].trim().toLowerCase();
 
   if (HLS_EXT.test(p)) return { kind: KIND.HLS, via: "url", ext, reason: "URL ends in .m3u8" };
   if (DASH_EXT.test(p)) return { kind: KIND.DASH, via: "url", ext, reason: "URL ends in .mpd" };
@@ -123,7 +129,12 @@ export function classify({ url = "", contentType = "" } = {}) {
   if (HLS_MIME.test(ct)) return { kind: KIND.HLS, via: "mime", ext, reason: `Content-Type ${ct}` };
   if (DASH_MIME.test(ct)) return { kind: KIND.DASH, via: "mime", ext, reason: `Content-Type ${ct}` };
 
-  // application/vnd.apple.mpegurl can also arrive without a .m3u8 path.
+  // A transport stream announced by Content-Type is a TS file whatever its
+  // path says.
+  if (/^(video\/mp2t|video\/mpeg-ts|application\/mp2t)$/.test(ct)) {
+    return { kind: KIND.DIRECT, via: "mime", ext: "ts", reason: `Content-Type ${ct}` };
+  }
+
   if (DIRECT_EXT.test(p)) return { kind: KIND.DIRECT, via: "url", ext, reason: "media file extension" };
   if (DIRECT_MIME.test(ct)) return { kind: KIND.DIRECT, via: "mime", ext, reason: `Content-Type ${ct}` };
 

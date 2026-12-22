@@ -334,10 +334,12 @@ function parseSampleEntry(b, fourcc, payload, end, kids, depth) {
 }
 
 function isAudioFourcc(fourcc) {
+  const k = String(fourcc || "").toLowerCase();
   return (
     AUDIO_CODEC_NAMES[fourcc] != null ||
+    AUDIO_CODEC_NAMES[k] != null ||
     /^(mp4a|ac-3|ec-3|ac-4|opus|alac|flac|sowt|twos|lpcm|samr|sawb|ulaw|alaw|dtsc|dtse|dtsh|dtsl|dtsx|mha1|mhm1)$/.test(
-      fourcc
+      k
     )
   );
 }
@@ -375,9 +377,51 @@ function channelsForAcmod(acmod, lfeon) {
 export function codecName(fourcc, type) {
   if (VIDEO_CODEC_NAMES[fourcc]) return VIDEO_CODEC_NAMES[fourcc];
   if (AUDIO_CODEC_NAMES[fourcc]) return AUDIO_CODEC_NAMES[fourcc];
+  const lower = String(fourcc || "").toLowerCase();
+  const lowerHit = Object.keys(AUDIO_CODEC_NAMES).find((k) => k.toLowerCase() === lower);
+  if (lowerHit) return AUDIO_CODEC_NAMES[lowerHit];
+  const videoHit = Object.keys(VIDEO_CODEC_NAMES).find((k) => k.toLowerCase() === lower);
+  if (videoHit) return VIDEO_CODEC_NAMES[videoHit];
   if (type === HANDLER.VIDEO) return fourcc || "video";
   if (type === HANDLER.AUDIO) return fourcc || "audio";
   return fourcc || "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Plain-MP4 rewrite (fragmented MP4 -> standard MP4)
+// ---------------------------------------------------------------------------
+
+/** True when the file has a top-level `moof` fragment (fragmented MP4). */
+export function isFragmentedMp4(bytes) {
+  for (const b of boxes(bytes, 0, bytes.length)) {
+    if (b.type === "moof") return true;
+  }
+  return false;
+}
+
+/**
+ * Rewrite a fragmented MP4 into a plain, non-fragmented MP4.
+ *
+ * Fragmented MP4s (HLS/DASH segments and MediaRecorder's MP4 output) keep
+ * their `moov` tables incomplete: a browser may seek poorly or a desktop
+ * player may refuse the file. The coded samples are copied verbatim into one
+ * standard file — no re-encode, no quality change.
+ *
+ * Returns a Uint8Array. Throws when no usable track/samples are present.
+ */
+export function remuxMp4ToPlain(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const info = parseTracks(bytes);
+  if (!info.tracks.length) throw new Error("remuxMp4ToPlain: no MP4 tracks found");
+  const tracks = [];
+  for (const t of info.tracks) {
+    const extracted = extractSamples(bytes, t.id);
+    if (extracted && extracted.samples && extracted.samples.length && extracted.entry) {
+      tracks.push(extracted);
+    }
+  }
+  if (!tracks.length) throw new Error("remuxMp4ToPlain: no extractable samples");
+  return muxTracks(tracks);
 }
 
 // ---------------------------------------------------------------------------
@@ -730,12 +774,22 @@ export function muxTracks(tracks) {
       // the sample table it produced sits at the top level; accept either shape
       // so a handler type is never silently guessed.
       const info = t.track || t;
+      const dataOf = (s) => (s instanceof Uint8Array ? s : new Uint8Array(s));
+      let entry = dataOf(t.entry);
+      let type = info.type === HANDLER.AUDIO ? HANDLER.AUDIO : HANDLER.VIDEO;
+      // A `soun` track whose sample entry is an audio entry (even when the
+      // codec fourcc is uppercase, as MediaRecorder writes `Opus`) must be
+      // written with the audio handler and canonical entry.
+      if (info.type === HANDLER.AUDIO || isAudioEntry(entry)) {
+        type = HANDLER.AUDIO;
+        entry = normalizeAudioEntry(entry);
+      }
       return {
-        type: info.type === HANDLER.AUDIO ? HANDLER.AUDIO : HANDLER.VIDEO,
+        type,
         timescale: t.timescale,
-        entry: t.entry,
+        entry,
         samples: t.samples.map((s) => ({
-          data: s.data,
+          data: dataOf(s.data),
           duration: s.duration,
           flags: s.flags || 0,
           cts: s.cts || 0,
@@ -797,6 +851,32 @@ function buildMdatHeader(payload) {
   dv.setUint32(8, Math.floor((payload + 16) / 2 ** 32));
   dv.setUint32(12, (payload + 16) >>> 0);
   return head;
+}
+
+/** True when a sample-entry box is an ISO AudioSampleEntry (reserved at 8, data_ref at 14). */
+function isAudioEntry(entry) {
+  if (!entry || entry.length < 16) return false;
+  // An AudioSampleEntry begins with 6 reserved bytes (0) then data_reference_index (1).
+  for (let i = 0; i < 6; i += 1) if (entry[i] !== 0) return false;
+  return entry[6] === 0 && entry[7] === 1;
+}
+
+/**
+ * Normalise a raw audio sample-entry box for `buildStbl`:
+ *   * if its fourcc is an uppercase audio codec (e.g. `Opus` from
+ *     MediaRecorder), rewrite it to the canonical lowercase `opus` (`dOps`);
+ *   * if a `wave` wrapper is absent and the entry carries a `dOps` box, keep
+ *     it as-is (readers accept the flat layout).
+ */
+function normalizeAudioEntry(entry) {
+  if (!entry || entry.length < 8) return entry;
+  const four = String.fromCharCode(entry[4], entry[5], entry[6], entry[7]);
+  if (four === "Opus") {
+    const out = new Uint8Array(entry);
+    out.set([0x6f, 0x70, 0x75, 0x73], 4); // 'opus'
+    return out;
+  }
+  return entry;
 }
 
 function buildMoov(tracks, movieTimescale, movieDuration, dataStart) {

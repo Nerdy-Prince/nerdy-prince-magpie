@@ -3,6 +3,98 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.8.1 — 2026-12-22 — Faster downloads, smaller stalls, and one-click picks the right video
+
+Follow-up pass after real-use feedback: downloads still felt sluggish with occasional multi-second
+hangs, and the on-page one-click Download button sometimes saved a different video than the one
+clicked.
+
+### Fixed
+- **One-click Download picks the clicked player, not another video on the page.**
+  The overlay now sends a stable `blobKey` (media id from poster/title/data attributes, or a
+  per-element id) plus every URL the element exposed (`currentSrc` and `<source>` children).
+  For `blob:` players the service worker resolves candidates against that element first —
+  exact URL, remembered target for that element, media-id tokens, element title, then frame —
+  and only falls back to the tab-wide pool when nothing identifies the player. A double-click on
+  the on-page button is also ignored while a request is in flight.
+- **Overly aggressive URL dedupe no longer merges two different videos.** Selector query
+  parameters (`id`, `v`, `videoId`, `mediaId`, `clip`, …) are always kept even when their values
+  look like opaque base64/hex hashes.
+- **The segment-extension regex is fixed.** `SEGMENT_EXT` had a double-escaped backslash and
+  matched *no* URL, so `.ts`/`.m4s` segments leaked into the scan as phantom "videos"; it also
+  caused a 404 on one segment to strike through the whole playlist sharing its folder.
+  `markUnavailable` now only marks the exact URL, and segment rows are filtered on every entry
+  path, including the content script's resource-timing reports.
+- **Eliminated multi-second download stalls.**
+  - **OPFS appends were O(N²).** Opening a fresh async writable with `keepExistingData: true` per
+    chunk made Chromium copy the whole existing file each time (measured 8.7 s of pure store time
+    for 50 MB in 256 KB pieces). A dedicated worker (`offscreen/opfs-writer.js`) now holds a
+    `FileSystemSyncAccessHandle` and writes in place (~0.16 s for the same 50 MB), with a
+    throttled resume journal and the async path kept as fallback.
+  - **HLS segment writes are serialised** in the engine (concurrent workers no longer race
+    `handle.write`) and **direct downloads batch small stream chunks** (~1 MB) before appending.
+  - **Progress writes are throttled.** Rapid non-urgent `JOB_PROGRESS` ticks coalesce to one
+    persisted update per 250 ms per job, and `JOB_SEGMENT_DONE` no longer broadcasts a full panel
+    repaint for every segment.
+  - **Referer/Origin DNR rule is armed before the first byte** instead of only after a 403 rescue.
+  - **Offscreen startup race handled** (`sendToOffscreen` retries briefly while the document is
+    booting) and `startJob` now uses the retry-aware handoff.
+  - **Plain MP4 outputs skip the full-file remux read**, and the capture remux peeks before
+    loading the whole recording.
+- **Preview/thumbnail fetches no longer hang on a stalled host.** Each panel fetch has a 6 s
+  timeout, HLS preview segments are fetched concurrently (up to 4), variant inspection runs up
+  to 3 rows in parallel, and the overlay's live-stream probe is bounded to 900 ms.
+- **Playlist-vs-segment request race closed.** Playlist URLs seen in `onBeforeRequest` are
+  remembered briefly per tab, so a segment that arrives before its playlist's response is not
+  promoted to a row.
+
+### Tests
+- New unit tests in `tests/core.test.mjs` (now 164 passing): one-click blob target selection on a
+  multi-video page, non-blob `<source>` selection, selector-parameter dedupe, 404-on-segment not
+  striking through the playlist, and early-segment race suppression.
+- Browser acceptance: downloads (42/42), extension reload/resume (8/8), split-audio, capture,
+  shelf and anchors pass in real Chromium.
+
+## 3.8.0 — 2026-12-20 — Playable MP4 output; previews arrive together
+
+Two bugs the user hit in real use.
+
+### Fixed
+- **Downloads no longer land as raw MPEG-TS or fragmented MP4.** Whatever the
+  source container was, the finished file is now a standard, non-fragmented
+  `.mp4` that every player opens:
+  - **MPEG-TS (HLS `.ts` segments, and `.mp4` URLs that actually serve
+    `video/mp2t`)** is remuxed by a new pure-JS demuxer (`core/ts.mjs`):
+    H.264 Annex-B is repackaged as AVCC with an `avcC` box (PTS/DTS kept, so
+    B-frames stay exact) and AAC ADTS is stripped into raw frames with an
+    `esds` header. No re-encode — decoded frames and audio are bit-identical.
+  - **Fragmented MP4** (HLS/DASH fMP4 downloads and MediaRecorder captures) is
+    rewritten to a plain MP4 with complete sample tables
+    (`remuxMp4ToPlain`), so duration and seeking work in every player.
+  - A codec the remuxer cannot carry (e.g. HEVC in TS) is left untouched under
+    its original extension rather than failing the job.
+- **A `.mp4` URL serving `video/mp2t` is classified as a transport stream**
+  (`core/classify.mjs`, `guessDirectFormat`), so it is named and converted
+  correctly instead of saving TS bytes under `.mp4`.
+- **The video list now appears together instead of trickling in.** The preview
+  gate still withholds a row until its picture exists, but the thumbnail queue
+  grabs **four items at once** instead of one, each grab has a shorter deadline
+  (8 s), the row is only gate-timed once its grab actually starts, and a row
+  thumbnail for HLS fetches the opening segment instead of the four-scene hover
+  montage — faster rows, less data on a metered connection.
+- **One-click Record prefers MP4 (H.264 + Opus)** when the browser's
+  MediaRecorder supports it, falling back to WebM only when it does not.
+- **Overlay one-click Download** deduplicates rotating signed URLs and never
+  picks a bare segment (`.ts`/`.m4s`) when its playlist is in the scan.
+
+### Tests
+- New `tests/ts.test.mjs` (in `npm test`): TS -> MP4 and fMP4 -> plain MP4
+  conversion against the real fixtures, codec-sample preservation, SPS
+  dimensions, `video/mp2t` classification.
+- `tests/e2e/acceptance.mjs` verifies converted downloads structurally (plain
+  MP4, no `moof`) and proves decoded video/audio hashes are identical to the
+  source fixtures.
+
 ## 3.7.0 — 2026-12-14 — The controls truly stick to the video (and step aside)
 
 ### Fixed
