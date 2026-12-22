@@ -17,8 +17,11 @@ stream on a page — and brings them home **verified**. It is a Manifest V3 Chro
 extension with a live preview, resumable downloads, live HLS recording, and a pure-Rust-free,
 honest output path: nothing is re-encoded, everything is checked before it is saved.
 
-> v1.x was an MSE/popup recorder, fully replaced by the 2.0 rewrite. **3.4.x** adds
-> on-page one-click **Download** and **Record** buttons (the latter captures a
+> v1.x was an MSE/popup recorder, fully replaced by the 2.0 rewrite. **3.8.x** turns
+> every download into a standard playable `.mp4` (MPEG-TS and fragmented MP4 are remuxed
+> without re-encoding), eliminates multi-second download stalls with an OPFS sync writer,
+> and makes the on-page one-click button pick the exact player you clicked.
+> **3.4.x** adds on-page one-click **Download** and **Record** buttons (the latter captures a
 > protected MSE player such as YouTube's, which has no fetchable URL), lists a
 > video only once its preview exists, and makes hover previews play *in* the row.
 > **3.2.0** lists a video only once it is actually usable, and **3.1.0** renamed the
