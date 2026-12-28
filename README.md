@@ -1,6 +1,8 @@
-![Magpie — Video downloads & live recording](.github/np/banner.png)
+# <img src=".github/np/logo.svg" width="44" height="44" align="absmiddle" alt=""> Magpie
 
-# Magpie — Video & Stream Grabber
+Magpie finds videos and audio streams on the page you’re viewing. Preview a stream in the side panel before you download it, or start recording a live HLS broadcast.
+
+![Magpie — Video downloads & live recording](.github/np/banner.png)
 
 <p align="center">
   <a href="https://github.com/Nerdy-Prince/nerdy-prince-magpie/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Nerdy-Prince/nerdy-prince-magpie?style=flat-square&color=b78bff"></a>
