@@ -1,3 +1,5 @@
+![Magpie — Video downloads & live recording](.github/np/banner.png)
+
 # Magpie — Video & Stream Grabber
 
 <p align="center">
