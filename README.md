@@ -27,7 +27,30 @@ honest output path: nothing is re-encoded, everything is checked before it is sa
 > **3.2.0** lists a video only once it is actually usable, and **3.1.0** renamed the
 > project to Magpie and rebuilt the interface (see [What changed in 3.0](#what-changed-in-30)).
 
+### 🎬 Demo
+
+<p align="center">
+  <a href="https://github.com/Nerdy-Prince/nerdy-prince-magpie/releases/download/v3.8.4/magpie-demo.mp4">
+    <img src="docs/panel-thumbs.png" alt="Magpie demo — click to play the video" width="280">
+  </a>
+</p>
+
+▶️ [Watch the demo video](https://github.com/Nerdy-Prince/nerdy-prince-magpie/releases/download/v3.8.4/magpie-demo.mp4) — captures a stream and saves a verified `.mp4`.
+
+<p align="center">
+  <a href="docs/panel.png"><img src="docs/panel.png" alt="Magpie side panel — dark theme" width="42%"></a>
+  <a href="docs/panel-light.png"><img src="docs/panel-light.png" alt="Magpie side panel — light theme" width="42%"></a>
+</p>
+
+<p align="center">
+  <a href="docs/preview.png"><img src="docs/preview.png" alt="Magpie screening room preview" width="42%"></a>
+  <a href="docs/settings.png"><img src="docs/settings.png" alt="Magpie settings" width="42%"></a>
+</p>
+
+*Screenshots: dark/light side panel, screening room and settings — click to open full size.*
+
 ---
+
 
 ## English
 
@@ -63,6 +86,10 @@ honest output path: nothing is re-encoded, everything is checked before it is sa
   or DASH adaptation set is downloaded on both tracks and **remuxed into one file with sound**
   (coded samples copied verbatim — no re-encode). This holds for the common CDN shape whose variant
   lists both codecs while still demuxing the audio.
+- **Local/VPN-safe discovery:** local or loopback non-media services (including VPN/proxy control
+  APIs) are never promoted into the media list; genuine local media on any port still works, and an
+  exact local endpoint can be allowlisted in Settings. Magpie never scans local ports or changes
+  global proxy configuration.
 
 ### Install (unpacked)
 
@@ -135,6 +162,12 @@ npm run lint          # syntax, extension drift, manifest, MV3
 npm test              # unit tests
 npm run test:e2e      # loads the extension in Chrome for Testing
 npm run test:audio    # real download + ffprobe: the output file has sound
+npm run test:capture  # on-page recorder handshake, ordering and failure paths
+npm run test:split    # split-audio HLS collapse check
+npm run test:anchors  # overlay anchoring and scroll visibility
+npm run test:shelf    # unavailable shelf folding/promotion
+npm run test:local-policy # local/VPN endpoint safety
+npm run test:all      # lint + unit + every browser e2e suite
 ```
 
 ### Legal note
@@ -156,6 +189,20 @@ site's rules is the user's responsibility.
 > نسخهٔ ۱.x یک ضبط‌کنندهٔ MSE/popup بود که در بازنویسی ۲.۰ کامل جایگزین شد. در نسخهٔ
 > **۳.۰.۰** پروژه به Magpie تغییر نام داد، رابط‌کاربری از نو ساخته شد و مجموعه‌ای از باگ‌های
 > واقعی درستی برطرف شد.
+
+### 🎬 نمایش
+
+<p align="center">
+  <a href="docs/panel.png"><img src="docs/panel.png" alt="پنل Magpie — تم تیره" width="42%"></a>
+  <a href="docs/panel-light.png"><img src="docs/panel-light.png" alt="پنل Magpie — تم روشن" width="42%"></a>
+</p>
+
+<p align="center">
+  <a href="docs/preview.png"><img src="docs/preview.png" alt="اتاق نمایش Magpie" width="42%"></a>
+  <a href="docs/settings.png"><img src="docs/settings.png" alt="تنظیمات Magpie" width="42%"></a>
+</p>
+
+*تصاویر: پنل تیره/روشن، اتاق نمایش و تنظیمات — برای اندازهٔ کامل کلیک کنید.*
 
 ### چه می‌کند
 
@@ -239,6 +286,12 @@ npm run lint          # سینتکس، drift پسوندها، مانیفست، M
 npm test              # تست‌های واحد
 npm run test:e2e      # بارگذاری اکستنشن در Chrome for Testing
 npm run test:audio    # دانلود واقعی + ffprobe: فایل خروجی صدا دارد
+npm run test:capture  # ضبط صفحه، ترتیب قطعه‌ها و مسیرهای خطا
+npm run test:split    # بررسی ادغام صدای جدا
+npm run test:anchors  # چسبیدن overlay و نمایش هنگام اسکرول
+npm run test:shelf    # پنهان/بازیابی منابع ناموجود
+npm run test:local-policy # سیاست امنیتی endpointهای محلی/VPN
+npm run test:all      # lint + تست واحد + همهٔ e2eهای مرورگر
 ```
 
 ### نکتهٔ حقوقی

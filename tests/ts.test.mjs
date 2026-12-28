@@ -11,6 +11,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,8 +30,13 @@ import {
   remuxMp4ToPlain,
   isFragmentedMp4,
   HANDLER,
+  boxes,
+  findBoxes,
 } from "../core/mp4.mjs";
-import { verifyOutput } from "../core/verify.mjs";
+import { readU32 } from "../core/bytes.mjs";
+import { verifyOutput, verifyOutputStream } from "../core/verify.mjs";
+import { sniffContainer, isFragmentFilename } from "../core/sniff.mjs";
+import { isAudioRenditionUrl } from "../core/hls.mjs";
 import { classify } from "../core/classify.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -222,4 +229,153 @@ test("parseSpsSize reads the cropped dimensions of the fixture's SPS", () => {
   const size = parseSpsSize(sps);
   assert.equal(size.width, 480);
   assert.equal(size.height, 270);
+});
+
+// ===========================================================================
+// Container sniffing / verification-order regressions (VERIFY_FAILED: no moov)
+// ===========================================================================
+
+test("sniffContainer identifies real MP4, fMP4, TS, and a bare fMP4 fragment", () => {
+  const direct = sniffContainer(expected("direct.mp4"));
+  assert.equal(direct.kind, "mp4");
+  assert.equal(direct.hasMoov, true);
+  assert.equal(direct.hasMoof, false);
+
+  const fmp4 = sniffContainer(expected("hls_fmp4.mp4"));
+  assert.equal(fmp4.kind, "fmp4");
+  assert.equal(fmp4.hasMoov, true);
+  assert.equal(fmp4.hasMoof, true);
+
+  const ts = sniffContainer(expected("hls_ts.ts"));
+  assert.equal(ts.kind, "ts");
+
+  const init = readBin(path.join(FX, "hls_fmp4", "v0", "init.mp4"));
+  assert.equal(sniffContainer(init).kind, "mp4", "the EXT-X-MAP init alone is a moov-bearing MP4");
+
+  const seg = readBin(path.join(FX, "hls_fmp4", "v0", "seg0.m4s"));
+  const sn = sniffContainer(seg);
+  assert.equal(sn.kind, "mp4-fragment");
+  assert.equal(sn.hasMoov, false);
+  assert.equal(sn.hasMoof, true);
+
+  const html = new TextEncoder().encode("<!doctype html><html><body>403</body></html>");
+  assert.equal(sniffContainer(html).kind, "html");
+});
+
+test("verifying a bare fMP4 segment as MP4 explains the missing moov and that it is a fragment", async () => {
+  const seg = readBin(path.join(FX, "hls_fmp4", "v0", "seg0.m4s"));
+  const v = await verifyOutputStream("mp4", seg.length, async (start, end) => seg.subarray(start, end));
+  assert.equal(v.ok, false);
+  assert.ok(v.reasons.some((r) => /no moov box/.test(r)), v.reasons.join("; "));
+  assert.ok(v.reasons.some((r) => /fragmented-MP4 segment/.test(r)), v.reasons.join("; "));
+});
+
+test("verifying a TS file declared as MP4 says it is MPEG-TS, not a cryptic moov failure", async () => {
+  const ts = expected("hls_ts.ts");
+  const v = await verifyOutputStream("mp4", ts.length, async (start, end) => ts.subarray(start, end));
+  assert.equal(v.ok, false);
+  assert.ok(v.reasons.some((r) => /MPEG-TS, not MP4/.test(r)), v.reasons.join("; "));
+});
+
+test("verifying an fMP4 with its init passes (moov + moof is a valid complete fragmented MP4)", async () => {
+  const fmp4 = expected("hls_fmp4.mp4");
+  const v = await verifyOutputStream("mp4", fmp4.length, async (start, end) => fmp4.subarray(start, end));
+  assert.equal(v.ok, true, v.reasons.join("; "));
+});
+
+test("isFragmentFilename flags init/seg/chunk/numeric names but not ordinary video names", () => {
+  for (const u of [
+    "https://cdn.test/hls_fmp4/v0/init.mp4",
+    "https://cdn.test/hls_fmp4/v0/seg_001.mp4",
+    "https://cdn.test/hls_fmp4/v0/chunk-00001.mp4",
+    "https://cdn.test/hls_fmp4/v0/0001.mp4",
+    "https://cdn.test/hls_fmp4/v0/fragment-2.mp4",
+  ]) {
+    assert.equal(isFragmentFilename(u), true, u);
+  }
+  for (const u of [
+    "https://cdn.test/v/sample.mp4",
+    "https://cdn.test/v/hls_fmp4/master.m3u8",
+    "https://cdn.test/v/stream%22media%22",
+  ]) {
+    assert.equal(isFragmentFilename(u), false, u);
+  }
+});
+
+
+// ===========================================================================
+// Audio rendition playlists vs. full video playlists
+// ===========================================================================
+
+test("isAudioRenditionUrl recognises audio-only rendition paths but not full video playlists", () => {
+  for (const u of [
+    "https://video.twimg.com/amplify_video/2135133811646062592/pl/mp4a/128000/zrFwGIYUIXQqtKNp.m3u8",
+    "https://cdn.test/hls_split/audio.m3u8",
+    "https://cdn.test/x/audio/index.m3u8",
+    "https://cdn.test/x/mp4a-128k.m3u8",
+    "https://cdn.test/x/audio_128.m3u8",
+  ]) {
+    assert.equal(isAudioRenditionUrl(u), true, u);
+  }
+  for (const u of [
+    "https://video.twimg.com/amplify_video/2135133811646062592/pl/hPSyfazlmc6ShHA2.m3u8",
+    "https://cdn.test/hls_split/master.m3u8",
+    "https://cdn.test/hls_split/video.m3u8",
+    "https://cdn.test/x/sample.mp4",
+    "https://cdn.test/x/audio-visual.m3u8",
+  ]) {
+    assert.equal(isAudioRenditionUrl(u), false, u);
+  }
+});
+
+test("convertTsToMp4 refuses to produce an audio-only MP4 from a TS with an unsupported video codec", { skip: !fs.existsSync("/usr/bin/ffmpeg") && !fs.existsSync(process.env.HOME + "/.local/bin/ffmpeg") }, () => {
+  // A HEVC+AAC transport stream: the remuxer cannot copy HEVC, so it must
+  // refuse (keeping the .ts) instead of saving an audio-only MP4 that plays
+  // "sound but no picture".
+  const ff = fs.existsSync("/usr/bin/ffmpeg") ? "/usr/bin/ffmpeg" : process.env.HOME + "/.local/bin/ffmpeg";
+  const tmp = path.join(requireTmpDir(), `magpie-hevc-${process.pid}.ts`);
+  const args = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "1", "-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "32k", "-f", "mpegts", tmp];
+  const r = spawnSync(ff, args, { encoding: "utf8" });
+  if (r.status !== 0 || !fs.existsSync(tmp)) {
+    fs.rmSync(tmp, { force: true });
+    return; // encoder not available: nothing to test here
+  }
+  try {
+    const bytes = readBin(tmp);
+    assert.throws(() => convertTsToMp4(bytes), /unsupported TS video codec|no usable H.264/);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+});
+
+function requireTmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "magpie-test-"));
+}
+
+test("remuxMp4ToPlain refuses to drop a declared video track (no audio-only remux)", () => {
+  // Zero the video track's trun sample counts in a copy of the real fMP4
+  // fixture: extraction yields audio samples only, and the remuxer must refuse
+  // instead of producing an audio-only plain MP4 ("sound but no picture").
+  const fmp4 = expected("hls_fmp4.mp4");
+  const info = parseTracks(fmp4);
+  assert.ok(info.video && info.audio, "fixture has both tracks");
+  const b = new Uint8Array(fmp4);
+  // The fixture's first moof has traf id 1 (video) trun at 1569 and traf id 2
+  // (audio) trun at 1841; locate dynamically so a regenerated fixture still works.
+  let patched = 0;
+  for (const moof of [...boxes(b, 0, b.length)].filter((x) => x.type === "moof")) {
+    for (const traf of findBoxes(b, moof, "traf")) {
+      const tfhd = findBoxes(b, traf, "tfhd")[0];
+      if (!tfhd) continue;
+      const tid = readU32(b, tfhd.bodyStart + 4);
+      if (tid !== info.video.id) continue;
+      for (const trun of findBoxes(b, traf, "trun")) {
+        const dv = new DataView(b.buffer, b.byteOffset);
+        dv.setUint32(trun.bodyStart + 4, 0); // sample_count = 0
+        patched += 1;
+      }
+    }
+  }
+  assert.ok(patched > 0, "video trun boxes found and zeroed");
+  assert.throws(() => remuxMp4ToPlain(b), /video track produced no samples/);
 });

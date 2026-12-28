@@ -421,6 +421,14 @@ export function remuxMp4ToPlain(input) {
     }
   }
   if (!tracks.length) throw new Error("remuxMp4ToPlain: no extractable samples");
+  // Never silently drop a declared track: losing the video samples while
+  // keeping audio turns a picture-with-sound download into an audio-only file
+  // that looks like a broken video ("picture does not come, only sound").
+  const kindOf = (t) => (t && (t.track || t).type);
+  const hasVideoTrack = tracks.some((t) => kindOf(t) === HANDLER.VIDEO);
+  const hasAudioTrack = tracks.some((t) => kindOf(t) === HANDLER.AUDIO);
+  if (info.video && !hasVideoTrack) throw new Error("remuxMp4ToPlain: video track produced no samples");
+  if (info.audio && !hasAudioTrack) throw new Error("remuxMp4ToPlain: audio track produced no samples");
   return muxTracks(tracks);
 }
 

@@ -291,9 +291,18 @@ function ffprobeFile(file) {
     { encoding: "utf8" }
   );
   const probe = ffprobe(file);
+  const kindsRes = spawnSync(
+    "ffprobe",
+    ["-v", "error", "-show_entries", "stream=codec_type", "-of", "default=nw=1:nk=1", file],
+    { encoding: "utf8" }
+  );
+  const streams = kindsRes.status === 0
+    ? (kindsRes.stdout || "").split("\n").map((x) => x.trim()).filter(Boolean).map((codec_type) => ({ codec_type }))
+    : [];
   return {
     ok: probe.ok && res.status === 0,
     duration: probe.ok ? probe.duration : 0,
+    streams,
     error: (res.stderr || "").trim().slice(0, 200) || probe.error || "",
   };
 }
@@ -682,6 +691,16 @@ try {
           probe.ok && probe.duration > 0,
           probe.ok ? `duration ${probe.duration}s` : probe.error
         );
+        if (mode === "converted") {
+          // Every converted video must really carry a picture track; a file
+          // with only audio ("sound but no picture") must never pass.
+          const kinds = probe.streams.map((s) => s.codec_type);
+          check(
+            `${label} converted output carries a video stream (not audio-only)`,
+            kinds.includes("video"),
+            kinds.length ? JSON.stringify(kinds) : "no streams decoded"
+          );
+        }
 
         const wantedDuration = playlistDuration(key);
         check(

@@ -1,6 +1,6 @@
 {
   "name": "nerdy-prince-magpie",
-  "version": "3.8.1",
+  "version": "3.8.4",
   "description": "Magpie — collects videos and streams on any page (direct, HLS with AES-128, static DASH) with a side-panel preview, resumable verified downloads and live HLS recording.",
   "main": "background.js",
   "type": "module",
@@ -29,7 +29,8 @@
     "hls.js": "^1.7.3"
   },
   "scripts": {
-    "test": "node --test tests/core.test.mjs tests/engine.test.mjs tests/dash.test.mjs tests/mp4.test.mjs tests/ts.test.mjs tests/store.test.mjs tests/drm.test.mjs tests/hardening.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/engine.test.mjs tests/dash.test.mjs tests/mp4.test.mjs tests/ts.test.mjs tests/store.test.mjs tests/drm.test.mjs tests/hardening.test.mjs tests/network-policy.test.mjs",
+    "test:all": "npm run lint && npm test && npm run test:e2e && npm run test:capture && npm run test:split && npm run test:anchors && npm run test:shelf && npm run test:audio && npm run test:local-policy",
     "test:e2e": "node tests/e2e/smoke.mjs && node tests/e2e/acceptance.mjs",
     "test:smoke": "node tests/e2e/smoke.mjs",
     "test:acceptance": "node tests/e2e/acceptance.mjs",
@@ -38,6 +39,7 @@
     "test:anchors": "node tests/e2e/anchors.mjs",
     "test:shelf": "node tests/e2e/shelf.mjs",
     "test:audio": "node tests/e2e/audio.mjs",
+    "test:local-policy": "node tests/e2e/local-policy.mjs",
     "fixtures": "node tools/make-fixtures.mjs",
     "package": "node tools/package.mjs",
     "lint": "node tools/lint.mjs"

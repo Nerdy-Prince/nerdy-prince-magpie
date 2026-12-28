@@ -3,6 +3,129 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.8.4 — 2026-12-28 — Reliability pass: capture, retries, Range identity, local/VPN endpoint safety, panel ordering
+
+### Fixed
+- **Recording (`MediaRecorder` + offscreen sink)**
+  - Chunks carry explicit sequence numbers and are written in order; duplicate, out-of-order or
+    malformed chunks are rejected instead of silently dropped.
+  - The chunk counter only advances after the offscreen write is acknowledged; a failed write or
+    close poisons the capture and cannot be reported as a saved file.
+  - The final `dataavailable` flush is awaited before `CAPTURE_CLOSE`; the recorder stop event and
+    error path are handled once; track-end auto-finalizes the recording.
+- **Downloads and retries**
+  - Request retry sleeps now honour external abort immediately; a retry budget deadline stops
+    retries before the next wait.
+  - Long `Retry-After` values (e.g. an hour) are no longer clamped to 20s into a busy retry loop;
+    they fail explicitly with the requested wait attached.
+  - `Content-Range` parsing supports standard `bytes start-end/total` and `bytes=start-end/total`;
+    resume/tail requests reject rewound/duplicate ranges and a server that ignores Range while
+    filling a short tail instead of corrupting the output.
+  - Live HLS refuses a playlist whose `MEDIA-SEQUENCE` moves backwards and reports sequence gaps.
+- **Local/VPN-like endpoints**
+  - New `core/network-policy.mjs` gates media candidates: local/non-media services (VPN/proxy
+    control planes, JSON APIs, HTML) are never promoted into the scan even if their path ends in a
+    media extension; real local media on any port is still accepted.
+  - The panel settings expose optional exact local endpoint exceptions (for example a custom local
+    CDN) without scanning ports or changing global proxy settings.
+  - `NETWORK_STATUS` reports VPN/proxy state honestly as `unknown` (Magpie does not inspect system
+    proxy or local ports).
+- **Panel/state consistency**
+  - `GET_SCAN`/`GET_JOBS` responses are versioned and out-of-order/older responses no longer clear
+    the last good list; invalid replies are ignored.
+  - Jobs carry a revision; late progress/segment events cannot resurrect a finished job.
+  - A completed navigation triggers a bounded follow-up rescan, closing the post-restart empty-panel
+    race.
+  - Child HLS playlists under a known master are suppressed synchronously (including same-folder
+    `master.m3u8` + `video.m3u8`), while reachable sources remain in the main list even if their
+    thumbnail is still being grabbed.
+- **Overlay visibility** re-evaluates on scroll and hides controls when the video is half scrolled
+  out of view.
+
+### Tests
+- Unit suite now **193 passing** (including local endpoint policy, retry abort/deadline/long
+  Retry-After, Range identity, live sequence rollback).
+- Browser e2e: capture (sequence/duplicate/malformed/failure paths), local-policy, smoke, anchors,
+  shelf, split-audio, audio, and full acceptance suite pass in Chrome for Testing 159.
+
+## 3.8.3 — 2026-12-22 — No more "sound but no picture": audio renditions never become the download
+
+Follow-up pass after real-use feedback: a downloaded file played sound but showed no picture.
+The saved file was traced to X's separate audio rendition playlist
+(`.../pl/mp4a/128000/<hash>.m3u8`), which one-click had picked instead of the full video playlist.
+
+### Fixed
+- **Audio rendition playlists are no longer treated as videos.**
+  - `core/hls.mjs` gains `isAudioRenditionUrl()` (recognises `/audio/`, `/mp4a/`, `audio.m3u8`,
+    `mp4a-128k.m3u8`, X's `/pl/mp4a/128000/x.m3u8`, …).
+  - The service worker flags such rows (`audioRendition`), excludes them from one-click target
+    ranking, and when an element/row points at an audio rendition it resolves to the full video
+    playlist sharing the same media id (or an ancestor folder) instead.
+  - The panel hides audio-rendition rows whenever a non-audio HLS playlist from the same stream
+    group exists, and labels a standalone one as audio.
+  - A truly standalone audio-rendition playlist is resolved by the engine as `audio`, so it saves
+    as `.m4a` instead of a picture-less `.mp4`.
+- **Converters refuse to silently drop the video track.**
+  - `convertTsToMp4` throws when the TS carried a video PID/unsupported video codec (e.g. HEVC)
+    and no video track could be produced — the original `.ts` is kept instead of an audio-only MP4.
+  - `remuxMp4ToPlain` throws when a declared video or audio track yielded no samples instead of
+    writing a single-track file.
+  - `verifyAndConvert` downgrades a final MP4 that contains only an audio track to `.m4a`
+    (never delivered as a "video" with no picture).
+
+- **Stalled thumbnail grabs no longer block the rest of the list.** The preview prep queue
+  now races each frame grab against a hard deadline, so a stuck source always releases its
+  slot and later rows (a split-audio master included) appear instead of waiting forever.
+
+### Tests
+- Unit suite now **183 passing**: audio-rendition URL heuristic, one-click resolving an audio
+  rendition to the full playlist, ranking never preferring audio, standalone audio rendition
+  saved as `.m4a`, HEVC TS conversion refusal, and fragmented-MP4 remux refusing a dropped
+  video track.
+- E2E download checks now assert every converted output carries a real `video` stream, and the
+  split-audio check asserts the audio rendition playlist is never listed as a row.
+
+## 3.8.2 — 2026-12-22 — No more `VERIFY_FAILED: no moov box`; one-click really picks the clicked video; stale-context errors handled
+
+Follow-up pass after real-use feedback: downloads failed with `VERIFY_FAILED · output failed
+verification: no moov box`, one-click still sometimes grabbed another video, and reloading the
+extension produced `Extension context invalidated`.
+
+### Fixed
+- **`VERIFY_FAILED: no moov box` eliminated.** Verification used to run *before* the TS/fMP4
+  remuxer, so an HLS/DASH download whose container was MPEG-TS, fragmented MP4, or a bare
+  fMP4 segment was judged on its raw bytes (which have no top-level `moov`) and failed. The
+  offscreen worker now sniffs the real container first (`core/sniff.mjs`):
+  - MPEG-TS → verified as TS → remuxed to plain MP4;
+  - fMP4 with its init (`moov` + `moof`) → verified → rewritten to plain MP4;
+  - plain MP4 → verified in place;
+  - bare fMP4 fragment (no `moov`) or an HTML error page → a clear message (and fragments are
+    never offered as rows or picked by one-click in the first place).
+  Streaming verification also reuses one `File` snapshot, so walking thousands of boxes is fast.
+- **One-click Download picks the clicked player.** The resolver no longer tokenises the whole
+  page URL or the shared page title (a post/author id or a common title could match every row
+  and fall back to "newest"). It ranks element-specific evidence (exact URL → recent media
+  resources captured around `play` → remembered binding incl. session storage across SW
+  eviction → media-id shared with the poster/data-*/blob URL → element label → play-time/
+  duration match → frame), and when nothing proves ownership it runs a short play probe; an
+  ambiguous multi-stream tab is refused with a message instead of guessing. A remembered
+  per-element binding wins over newer unrelated rows. Clicking a player whose `src` is a
+  fragment resolves to the playlist beside it.
+- **`Extension context invalidated` handled cleanly.** Content scripts (`detect.js`,
+  `overlay.js`) and the panel now detect a stale extension context, stop their timers/UI, and
+  tell the user in Persian to refresh the page / reopen the panel instead of surfacing the raw
+  English exception. All `lastError` reads are guarded (they can throw in an orphaned script).
+- **Overly aggressive URL dedupe fixed (again, safely).** Only known signing parameters
+  (`token`, `sig`, `expires`, `x-amz-*`, …) are dropped; any other query parameter is kept even
+  when its value looks like an opaque hash, so two `?media=<hash>` videos never merge.
+
+### Tests
+- Unit suite now **176 passing** (new tests for fragmented-MP4 verification/sniffing, fragment
+  filename detection, opaque query dedupe, shared page-title refusal, remembered bindings,
+  shared page-id rejection, fragment→playlist resolution).
+- Real-Chromium e2e: smoke (10/10), feed placeholders (12/12), downloads (42/42 — TS, fMP4 and
+  AES-128 all convert to plain playable MP4 and decode identically).
+
 ## 3.8.1 — 2026-12-22 — Faster downloads, smaller stalls, and one-click picks the right video
 
 Follow-up pass after real-use feedback: downloads still felt sluggish with occasional multi-second

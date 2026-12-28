@@ -76,10 +76,21 @@
              title="۰ یعنی بدون محدودیت؛ ضبط تا پایان پخش ادامه دارد">
     </div>
 
+    <div class="field">
+      <label for="local-exceptions">استثنای endpoint محلی (اختیاری)</label>
+      <textarea id="local-exceptions" class="input" rows="2" spellcheck="false" dir="ltr"
+                placeholder="http://127.0.0.1:8080/stream"
+                title="فقط endpoint دقیق محلی که خودتان می‌خواهید مجاز باشد؛ بدون اسکن پورت"></textarea>
+    </div>
+
     <p class="hint">
       قطعه‌ها هم‌زمان گرفته می‌شوند اما به ترتیب شماره روی دیسک نوشته می‌شوند؛
       پس عدد کمتر فقط سرعت را کم می‌کند، نه سالم بودن فایل را.
       سقف ضبط زنده روی <span class="num" dir="ltr">0</span> باشد، ضبط تا پایان پخش ادامه دارد.
+    </p>
+
+    <p class="hint" id="network-status" dir="rtl">
+      وضعیت VPN/پراکسی: نامشخص — Magpie پورت‌های محلی را اسکن نمی‌کند و تنظیمات پراکسی سیستم یا مرورگر را نمی‌خواند.
     </p>
 
     <p class="hint hint--keys">

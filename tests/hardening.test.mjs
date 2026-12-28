@@ -202,3 +202,178 @@ test("a resumed run never re-fetches a recorded segment", async () => {
   assert.equal(second.ok, true);
   assert.ok(fetched >= 4, "the already-recorded segment was not fetched again");
 });
+
+
+// --------------------------------------------------------------------------- retry/abort regressions
+
+test("Retry-After longer than the wait cap is not silently clamped into a spam loop", async () => {
+  const { RETRY_DEFAULTS } = await import("../core/retry.mjs");
+  const { request } = await import("../core/engine.mjs");
+  let calls = 0;
+  const fake = async () => {
+    calls += 1;
+    return new Response("slow down", {
+      status: 429,
+      headers: { "retry-after": "3600" },
+    });
+  };
+  await assert.rejects(
+    () =>
+      request("https://example.invalid/r", {
+        fetchImpl: fake,
+        sleep: async () => {},
+        random: () => 0,
+        maxRetries: 4,
+      }),
+    (err) => err.code === "TIMEOUT" && Math.abs((err.details?.retryAfterMs ?? err.retryAfterMs ?? 0) - 3600_000) <= 1
+  );
+  assert.equal(calls, 1, "a huge Retry-After must not be retried immediately");
+  assert.equal(RETRY_DEFAULTS.maxWaitMs >= 120_000, true);
+});
+
+test("retry sleep aborts immediately when the caller cancels", async () => {
+  const { request } = await import("../core/engine.mjs");
+  const ac = new AbortController();
+  const started = Date.now();
+  let calls = 0;
+  const fake = async () => {
+    calls += 1;
+    return new Response("", { status: 429, headers: { "retry-after": "5" } });
+  };
+  setTimeout(() => ac.abort(), 40);
+  await assert.rejects(
+    () =>
+      request("https://example.invalid/cancel", {
+        fetchImpl: fake,
+        signal: ac.signal,
+        maxRetries: 4,
+        random: () => 0.5,
+      }),
+    (err) => err.code === "CANCELLED" || err.name === "AbortError"
+  );
+  assert.ok(Date.now() - started < 1500, `abort should be fast, took ${Date.now() - started}ms`);
+  assert.equal(calls, 1);
+});
+
+test("retry budget deadline stops retries before the next wait", async () => {
+  const { request } = await import("../core/engine.mjs");
+  let calls = 0;
+  const fake = async () => {
+    calls += 1;
+    return new Response("", { status: 500 });
+  };
+  await assert.rejects(
+    () =>
+      request("https://example.invalid/deadline", {
+        fetchImpl: fake,
+        sleep: async () => {},
+        random: () => 0.999,
+        baseDelayMs: 1000,
+        deadlineMs: 1,
+        maxRetries: 5,
+      }),
+    (err) => err.code === "TIMEOUT"
+  );
+  assert.ok(calls <= 1, `expected stop right after first wait, got ${calls} calls`);
+});
+
+test("direct tail range must start exactly at the requested offset", async () => {
+  const { runDirect } = await import("../core/engine.mjs");
+  const { createMemoryStore } = await import("./helpers/memory-store.mjs");
+  const store = createMemoryStore();
+  const h = await store.open("tail.mp4");
+  await h.append(new Uint8Array(100));
+  await h.close();
+  let n = 0;
+  const fake = async () => {
+    n += 1;
+    if (n === 1) {
+      // A deliberately broken server responds 206 with a rewound start.
+      return new Response(new Uint8Array(50), {
+        status: 206,
+        headers: {
+          "content-range": "bytes=50-99/150",
+          "content-length": "50",
+          "accept-ranges": "bytes",
+          "content-type": "video/mp4",
+        },
+      });
+    }
+    return new Response(new Uint8Array(0), { status: 500 });
+  };
+  await assert.rejects(
+    () =>
+      runDirect("https://cdn.test/tail.mp4", store, "tail.mp4", {
+        requestOpts: { fetchImpl: fake, sleep: async () => {}, maxRetries: 0 },
+      }),
+    (err) => err.code === "RANGE_MISMATCH"
+  );
+});
+
+
+test("live recording rejects a playlist that moves backwards in media sequence", async () => {
+  const { runLive } = await import("../core/engine.mjs");
+  const { createMemoryStore } = await import("./helpers/memory-store.mjs");
+  const store = createMemoryStore();
+  const base = "https://live.test/index.m3u8";
+  let polls = 0;
+  const fake = async (url) => {
+    polls += 1;
+    if (String(url).endsWith(".ts")) return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    if (polls === 1) {
+      // Live playlist (no ENDLIST), starting at sequence 5.
+      return new Response(
+        '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:5\n#EXTINF:2,\nseg5.ts\n',
+        { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }
+      );
+    }
+    // A misbehaving proxy or stale cache returns a much older media sequence.
+    return new Response(
+      '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\nseg1.ts\n',
+      { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }
+    );
+  };
+  const plan = {
+    live: true,
+    format: "ts",
+    mediaUrl: base,
+    segments: [{ index: 0, sequence: 5, uri: "https://live.test/seg5.ts", duration: 2 }],
+    init: [],
+    keyBytes: {},
+  };
+  await assert.rejects(
+    () =>
+      runLive(plan, store, "back.ts", {
+        pollIntervalMs: 1,
+        requestOpts: { fetchImpl: fake, sleep: async () => {}, maxRetries: 0 },
+      }),
+    (err) => err.code === "RANGE_MISMATCH"
+  );
+});
+
+
+test("local non-media control-plane HTTP response is not promoted into the scan", async () => {
+  const tabId = 991;
+  const { classify } = await import("../core/classify.mjs");
+  const { evaluateMediaEndpoint } = await import("../core/network-policy.mjs");
+  // Simulate a local VPN/proxy control API whose path happens to look media-like.
+  const url = "http://127.0.0.1:9090/api/video.mp4";
+  const v = evaluateMediaEndpoint(url, {
+    contentType: "application/json",
+    hasMediaExtension: true,
+    evidence: "network-media",
+    exceptions: [],
+  });
+  assert.equal(v.local, true);
+  assert.equal(v.allowed, false);
+  // Real local media remains allowed regardless of port.
+  const good = evaluateMediaEndpoint("http://127.0.0.1:8443/direct/sample.mp4", {
+    contentType: "video/mp4",
+    hasMediaExtension: true,
+    evidence: "network-media",
+    exceptions: [],
+  });
+  assert.equal(good.allowed, true);
+  // Classifier still classifies the URL shape (policy is a separate gate).
+  assert.notEqual(classify({ url, contentType: "application/json" }).kind, "unresolved");
+});

@@ -8,6 +8,7 @@ import {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
+const splitCount = (list) => (list || []).filter((x) => /hls_split/.test(x.url || "")).length;
 const check = (name, ok, detail = "") => {
   console.log(`${ok ? "ok  " : "fail"} ${name}${detail ? " — " + detail : ""}`);
   if (!ok) failures += 1;
@@ -51,7 +52,7 @@ try {
   for (let i = 0; i < 40; i++) {
     const res = await panel.evaluate(`return await chrome.runtime.sendMessage({ type: 'GET_SCAN', tabId: ${tabId} });`);
     items = (res && res.items) || [];
-    if (items.some((x) => /hls_split/.test(x.url || ""))) break;
+    if (splitCount(items) >= 3) break;
     await sleep(500);
   }
 
@@ -62,7 +63,10 @@ try {
 
   // Wait for rows, then count how many rows speak for the split stream.
   let allRows = [];
-  for (let i = 0; i < 32; i++) {
+  // Rows are revealed only after their preview frame is grabbed; the fixture
+  // page holds a dozen sources in one queue, so allow the split master its turn
+  // before judging the row list (the audio rendition is hidden the whole time).
+  for (let i = 0; i < 150; i++) {
     allRows = JSON.parse(
       await panel.evaluate(`
         return JSON.stringify([...document.querySelectorAll('#items li.item')].map(r => ({
@@ -70,8 +74,8 @@ try {
         })));
       `)
     );
-    if (allRows.some((x) => /hls_split/.test(x.url))) break;
-    await sleep(700);
+    if (allRows.some((x) => /hls_split\/master\.m3u8/.test(x.url))) break;
+    await sleep(1000);
   }
   console.log("  all rows:", JSON.stringify(allRows));
   const splitRows = allRows.filter((x) => /hls_split/.test(x.url));
@@ -80,6 +84,11 @@ try {
     "the split audio/video collapse to ONE visible row (the master)",
     splitRows.length === 1 && /master\.m3u8/.test(splitRows[0].url),
     JSON.stringify(splitRows)
+  );
+  check(
+    "the audio rendition playlist is not listed as a video row",
+    !allRows.some((x) => /audio\.m3u8/.test(x.url || "")),
+    JSON.stringify(allRows)
   );
 
   await closePage(browser, page);

@@ -1296,3 +1296,373 @@ test("a segment requested before its playlist response does not become a row", a
   assert.equal(items.some((i) => i.url.endsWith("master.m3u8")), true);
   assert.equal(items.filter((i) => i.url.endsWith(".ts")).length, 0);
 });
+
+// ===========================================================================
+// Regression tests for one-click "wrong video" and stale-context handling
+// ===========================================================================
+
+test("opaque-looking query values on non-volatile params never merge two videos", async () => {
+  const tabId = 316;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const hashA = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+  const hashB = "ZyXwVuTsRqPoNmLkJiHgFeDcBa987654";
+  await bgMessage(
+    { type: "DETECTED", url: `https://cdn.test/stream?media=${hashA}&token=111111111111`, contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await bgMessage(
+    { type: "DETECTED", url: `https://cdn.test/stream?media=${hashB}&token=222222222222`, contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(20);
+  const items = (await scanIn(tabId)).items;
+  assert.equal(items.length, 2, "two distinct media hashes must stay two rows");
+  // The same video re-requested with a rotated signature token stays one row.
+  await bgMessage(
+    { type: "DETECTED", url: `https://cdn.test/stream?media=${hashA}&token=999999999999`, contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(20);
+  assert.equal((await scanIn(tabId)).items.length, 2, "a rotated token param must dedupe onto the same row");
+});
+
+test("one-click blob download never picks an unrelated row from a shared page title", async () => {
+  const tabId = 317;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/feed/a.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://social.test/home" },
+    sender
+  );
+  await settle(15);
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/feed/b.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://social.test/home" },
+    sender
+  );
+  await settle(15);
+
+  // The clicked element shares only the page title with the rows (no poster
+  // id, no item label). Picking the newest row (b) would be the wrong video.
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://social.test/home",
+      title: "Home / Social",
+      src: "blob:https://social.test/xyz",
+      blobSrc: "blob:https://social.test/xyz",
+      poster: "https://img.test/thumb/not-an-id.jpg",
+      blobKey: "el-abcdef12",
+      elId: "el-abcdef12",
+      itemTitle: "",
+      play: { currentTime: 0, duration: 0 },
+    },
+    sender
+  );
+  // Ambiguous: 2 stream groups and no evidence — it must refuse, not guess.
+  assert.equal(r.ok, false, `an ambiguous tab must refuse, got ${JSON.stringify(r)}`);
+  assert.match(r.error, /شناسایی نشد/);
+});
+
+test("a remembered per-element binding wins over a newer unrelated row", async () => {
+  const tabId = 318;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/a/stream.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/b/stream.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+
+  const key = "my-element-key";
+  // First click on the element with exact no-URL evidence is ambiguous — but
+  // when the element itself exposes a non-blob URL, it binds that element.
+  const first = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://page.test/",
+      title: "Page",
+      src: "https://cdn.test/a/stream.m3u8",
+      blobKey: key,
+      elId: key,
+    },
+    sender
+  );
+  assert.equal(first.ok, true, JSON.stringify(first));
+
+  // Later, a newer row arrives in the tab and the same element is clicked
+  // again with only its blob: URL + key: the remembered binding still wins.
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/c/stream.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+  const second = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://page.test/",
+      title: "Page",
+      src: "blob:https://page.test/111",
+      blobSrc: "blob:https://page.test/111",
+      blobKey: key,
+      elId: key,
+    },
+    sender
+  );
+  assert.equal(second.ok, true, JSON.stringify(second));
+  const job = (await jobsIn())[second.jobId];
+  assert.equal(job.url, "https://cdn.test/a/stream.m3u8", "the remembered element target wins");
+});
+
+test("a common numeric id in the page URL is not treated as the clicked element's media id", async () => {
+  const tabId = 319;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  // Every stream and page share the author's post id 1234567890; the real
+  // media ids differ. The clicked element's poster carries its own id.
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/author/1234567890/video-a.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://social.test/author/1234567890" },
+    sender
+  );
+  await settle(15);
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/author/1234567890/video-b.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://social.test/author/1234567890" },
+    sender
+  );
+  await settle(15);
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://social.test/author/1234567890",
+      title: "Author / Social",
+      src: "blob:https://social.test/aaa",
+      blobSrc: "blob:https://social.test/aaa",
+      poster: "https://img.test/thumb/9876543210987654321/img/x.jpg",
+      blobKey: "9876543210987654321",
+      itemTitle: "",
+    },
+    sender
+  );
+  // Neither row owns the poster's media id, so the page path's shared author
+  // id must not match both and pick whichever is newest.
+  assert.equal(r.ok, false, `shared page id must not select a row, got ${JSON.stringify(r)}`);
+});
+
+test("a poster media id still picks its own row when the URL carries it in a query", async () => {
+  const tabId = 320;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/stream?videoId=1111111111111111111", contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/stream?videoId=2222222222222222222", contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://page.test/",
+      title: "Page",
+      src: "blob:https://page.test/bbb",
+      blobSrc: "blob:https://page.test/bbb",
+      poster: "https://img.test/amplify_video_thumb/1111111111111111111/img/x.jpg",
+      blobKey: "1111111111111111111",
+    },
+    sender
+  );
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const job = (await jobsIn())[r.jobId];
+  assert.match(job.url, /1111111111111111111/, `expect video A's stream, got ${job.url}`);
+});
+
+test("one-click on a fragment URL resolves to the playlist beside it, not the segment", async () => {
+  const tabId = 321;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/hls/master.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+  // A fragment/segment is reported by an <video src> (or came from webRequest):
+  // it must never become a downloadable target of its own beside a playlist.
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://page.test/",
+      title: "Page",
+      src: "https://cdn.test/hls/v0/seg0.m4s",
+      sources: ["https://cdn.test/hls/v0/seg0.m4s"],
+      poster: "",
+      blobKey: "el-frag1",
+    },
+    sender
+  );
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const job = (await jobsIn())[r.jobId];
+  assert.match(job.url, /master\.m3u8$/, `expect the playlist, got ${job.url}`);
+});
+
+test("a fragment filename beside a playlist is not listed as its own row", async () => {
+  const tabId = 322;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/vod/master.m3u8", contentType: "application/vnd.apple.mpegurl", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/vod/init.mp4", contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await bgMessage(
+    { type: "DETECTED", url: "https://cdn.test/vod/chunk-00001.mp4", contentType: "video/mp4", pageUrl: "https://page.test/" },
+    sender
+  );
+  await settle(15);
+  const urls = (await scanIn(tabId)).items.map((i) => i.url);
+  assert.ok(urls.some((u) => /master\.m3u8/.test(u)), "the playlist row exists");
+  assert.equal(urls.some((u) => /init\.mp4$/.test(u)), false, "init.mp4 is not a row beside its playlist");
+  assert.equal(urls.some((u) => /chunk-00001\.mp4$/.test(u)), false, "chunk-00001.mp4 is not a row beside its playlist");
+});
+
+
+test("one-click on an audio rendition playlist downloads the full video playlist (X split-audio)", async () => {
+  const tabId = 323;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const master =
+    "https://video.twimg.com/amplify_video/2135133811646062592/pl/hPSyfazlmc6ShHA2.m3u8?tag=29&v=214&variant_version=1";
+  const audio =
+    "https://video.twimg.com/amplify_video/2135133811646062592/pl/mp4a/128000/zrFwGIYUIXQqtKNp.m3u8";
+  // The audio rendition arrived and is newer than the master (exactly the
+  // state that produced an audio-only .mp4 on one-click).
+  await bgMessage(
+    { type: "DETECTED", url: master, contentType: "application/vnd.apple.mpegurl", pageUrl: "https://x.com/home" },
+    sender
+  );
+  await settle(15);
+  await bgMessage(
+    { type: "DETECTED", url: audio, contentType: "application/vnd.apple.mpegurl", pageUrl: "https://x.com/home" },
+    sender
+  );
+  await settle(15);
+
+  const items = (await scanIn(tabId)).items;
+  const audioItem = items.find((i) => i.url === audio);
+  assert.ok(audioItem, "audio rendition row was tracked");
+  assert.equal(audioItem.audioRendition, true, "the audio rendition is flagged");
+
+  // One-click from the blob element whose poster carries the shared media id.
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://x.com/home",
+      title: "Home / X",
+      src: "blob:https://x.com/abc",
+      blobSrc: "blob:https://x.com/abc",
+      poster: "https://pbs.twimg.com/amplify_video_thumb/2135133811646062592/img/x.jpg",
+      blobKey: "2135133811646062592",
+      elId: "el-x1",
+    },
+    sender
+  );
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const job = (await jobsIn())[r.jobId];
+  assert.match(job.url, /hPSyfazlmc6ShHA2\.m3u8/, `expect the full playlist, got ${job.url}`);
+  assert.equal(job.url === audio, false);
+});
+
+test("an audio rendition never outranks the full playlist when both match the clicked element", async () => {
+  const tabId = 324;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const master =
+    "https://video.twimg.com/amplify_video/2135133811646062592/pl/hPSyfazlmc6ShHA2.m3u8?tag=29&v=214&variant_version=1";
+  const audio =
+    "https://video.twimg.com/amplify_video/2135133811646062592/pl/mp4a/128000/zrFwGIYUIXQqtKNp.m3u8";
+  await bgMessage(
+    { type: "DETECTED", url: master, contentType: "application/vnd.apple.mpegurl", pageUrl: "https://x.com/home" },
+    sender
+  );
+  await settle(10);
+  await bgMessage(
+    { type: "DETECTED", url: audio, contentType: "application/vnd.apple.mpegurl", pageUrl: "https://x.com/home" },
+    sender
+  );
+  await settle(10);
+  // Element exposes the audio URL directly (currentSrc), e.g. a broken embed.
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://x.com/home",
+      title: "Home / X",
+      src: audio,
+      sources: [audio],
+      poster: "https://pbs.twimg.com/amplify_video_thumb/2135133811646062592/img/x.jpg",
+      blobKey: "2135133811646062592",
+    },
+    sender
+  );
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const job = (await jobsIn())[r.jobId];
+  assert.match(job.url, /hPSyfazlmc6ShHA2\.m3u8/, `expect the full playlist, got ${job.url}`);
+});
+
+test("a standalone audio-rendition playlist is still downloadable (labelled audio)", async () => {
+  const tabId = 325;
+  const sender = { tab: { id: tabId }, frameId: 0 };
+  const audio =
+    "https://video.twimg.com/amplify_video/9999999999999999999/pl/mp4a/128000/onlyaudio.m3u8";
+  await bgMessage(
+    { type: "DETECTED", url: audio, contentType: "application/vnd.apple.mpegurl", pageUrl: "https://x.com/i/status/1" },
+    sender
+  );
+  await settle(15);
+  const r = await bgMessage(
+    {
+      type: "OVERLAY_DOWNLOAD",
+      pageUrl: "https://x.com/i/status/1",
+      title: "Status / X",
+      src: audio,
+      sources: [audio],
+      blobKey: "el-audio1",
+    },
+    sender
+  );
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const job = (await jobsIn())[r.jobId];
+  assert.equal(job.url, audio);
+});
+
+test("a standalone audio-rendition playlist resolves as audio (saved as .m4a)", async () => {
+  const mod = await import("../core/engine.mjs");
+  const hls = await import("../core/hls.mjs");
+  // Unit-level: the URL heuristic + finishPlan decision.
+  assert.equal(hls.isAudioRenditionUrl("https://video.twimg.com/amplify_video/1/pl/mp4a/128000/x.m3u8"), true);
+  // Simulate resolveHls's standalone-media branch with an in-memory fetch.
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:2",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+    '#EXT-X-MAP:URI="init.mp4"',
+    "#EXTINF:2.0,",
+    "seg0.m4s",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith(".m3u8")) {
+      return new Response(playlist, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } });
+    }
+    return new Response(new Uint8Array(0), { status: 404 });
+  };
+  const plan = await mod.resolveHls(
+    "https://video.twimg.com/amplify_video/1/pl/mp4a/128000/x.m3u8",
+    { fetchImpl, sleep: async () => {} }
+  );
+  assert.equal(plan.kind, "audio");
+  assert.equal(plan.format, "mp4");
+  assert.equal(mod.outputExt(plan.format, plan.kind), "m4a");
+});

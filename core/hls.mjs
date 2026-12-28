@@ -405,6 +405,45 @@ export function codecLabel(codecs) {
   return [...audio, ...video].map((c) => c.split(".")[0]).join("+");
 }
 
+/**
+ * Does this URL name an audio-only HLS rendition / media playlist?
+ *
+ * Real split-audio masters give their soundtrack playlist a recognisable
+ * path: X/Twitter uses `/pl/mp4a/128000/<hash>.m3u8`, others `/audio/...`,
+ * `audio.m3u8`, `mp4a-128k.m3u8`. Treating such a playlist as an ordinary
+ * video row is how a one-click ended up saving an audio-only `.mp4` ("no
+ * picture, only sound") — the worker remuxed the audio rendition as if it
+ * were the video. This is a URL hint (conservative: only whole path segments
+ * or a filename stem that starts with the audio marker), used to rank and
+ * suppress audio renditions, never to reject a playlist that is genuinely the
+ * only thing on the page.
+ */
+export function isAudioRenditionUrl(url) {
+  let pathname = "";
+  try {
+    pathname = new URL(String(url || "")).pathname;
+  } catch {
+    pathname = String(url || "").split(/[?#]/)[0];
+  }
+  const lower = pathname.toLowerCase();
+  if (!/\.(m3u8|m3u)$/.test(lower)) return false;
+  const segs = lower.split("/").filter(Boolean);
+  for (const seg of segs) {
+    if (seg === "audio" || seg === "aud" || seg === "mp4a" || seg === "aac" || seg === "opus" || seg === "mp3") {
+      return true;
+    }
+    if (/^(audio|aud|mp4a|aac|opus|mp3)[-_]?\d+k?$/.test(seg)) return true;
+  }
+  const base = segs[segs.length - 1] || "";
+  const stem = base.replace(/\.(m3u8|m3u)$/, "");
+  if (
+    /^(audio|aud|mp4a|aac|opus|mp3)(?:[-_.]?(?:\d+(?:k|kbps)?|track|only|rendition))?$/.test(stem)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** True when every rendition group in a master is audio. */
 export function isAudioOnlyMaster(playlist) {
   return trackKind(playlist) === TRACK.AUDIO;

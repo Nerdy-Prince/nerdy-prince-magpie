@@ -39,10 +39,20 @@ try {
       // 1 KiB of base64 zeros.
       const data = btoaBytes(new Uint8Array(1024));
       const res = await panel.evaluate(`
-        return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_CHUNK', jobId: ${JSON.stringify(open.jobId)}, data: ${JSON.stringify(data)} }));
+        return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_CHUNK', jobId: ${JSON.stringify(open.jobId)}, seq: ${i}, data: ${JSON.stringify(data)} }));
       `);
       check(`chunk ${i} is accepted`, /"ok":true/.test(res), res);
     }
+
+    const dup = await panel.evaluate(`
+      return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_CHUNK', jobId: ${JSON.stringify(open.jobId)}, seq: 0, data: ${JSON.stringify(btoaBytes(new Uint8Array(1024)))} }));
+    `);
+    check("a duplicate capture sequence is rejected", /"ok":false/.test(dup) && /duplicate/i.test(dup), dup);
+
+    const outOfOrder = await panel.evaluate(`
+      return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_CHUNK', jobId: ${JSON.stringify(open.jobId)}, seq: 99, data: ${JSON.stringify(btoaBytes(new Uint8Array(16)))} }));
+    `);
+    check("an out-of-order capture sequence is rejected", /"ok":false/.test(outOfOrder) && /out-of-order/i.test(outOfOrder), outOfOrder);
 
     const closed = await panel.evaluate(`
       return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_CLOSE', jobId: ${JSON.stringify(open.jobId)} }));
@@ -63,6 +73,24 @@ try {
       !!(settled && settled.state === "done" && settled.bytes > 0),
       JSON.stringify(settled && { state: settled.state, bytes: settled.bytes, format: settled.format })
     );
+  }
+
+  // Negative path: a malformed base64 chunk must fail the capture and be reported,
+  // while a valid capture above still completes.
+  const badOpenRaw = await panel.evaluate(`
+    return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_START', pageUrl: ${JSON.stringify(pageUrl)}, title: 'capture bad', mime: 'video/webm' }));
+  `);
+  const badOpen = JSON.parse(badOpenRaw);
+  check("a second capture sink opens for the failure-path test", badOpen && badOpen.ok === true, badOpenRaw);
+  if (badOpen && badOpen.jobId) {
+    const badB64 = await panel.evaluate(`
+      return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_CHUNK', jobId: ${JSON.stringify(badOpen.jobId)}, seq: 0, data: '%%%not-base64%%%' }));
+    `);
+    check("a malformed capture chunk is rejected", /"ok":false/.test(badB64), badB64);
+    const badClose = await panel.evaluate(`
+      return JSON.stringify(await chrome.runtime.sendMessage({ type: 'CAPTURE_CLOSE', jobId: ${JSON.stringify(badOpen.jobId)} }));
+    `);
+    check("a poisoned capture cannot be reported as saved", /"ok":false/.test(badClose), badClose);
   }
 
   await closePage(browser, page);

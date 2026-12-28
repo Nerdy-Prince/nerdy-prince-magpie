@@ -72,10 +72,25 @@
    * reply is not an error: the literals above keep working, and the SW still
    * classifies every URL it is told about.
    */
+  /** True while this content script's extension context is still valid. */
+  function contextAlive() {
+    try {
+      return !!(globalThis.chrome && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
   function adoptExtensions() {
+    if (!contextAlive()) return;
     try {
       chrome.runtime.sendMessage({ type: "MEDIA_EXTENSIONS" }, (r) => {
-        void chrome.runtime.lastError;
+        try {
+          void chrome.runtime.lastError;
+        } catch {
+          /* context invalidated while the reply was in flight */
+          return;
+        }
         if (!r || !r.ok) return;
         if (!Array.isArray(r.hls) || !Array.isArray(r.dash) || !Array.isArray(r.direct)) return;
         buildRegexes(r.hls, r.dash, r.direct);
@@ -106,14 +121,45 @@
   let drmReported = new Set();
   const MAX_DRM = 500;
 
+  let orphaned = false;
+  let periodic = 0;
+  let observer = null;
+
+  /** Stop all periodic work once the extension context is invalidated. */
+  function markOrphaned() {
+    if (orphaned) return;
+    orphaned = true;
+    try {
+      const root = document.documentElement || document;
+      if (root) observer?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    clearInterval(periodic);
+  }
+
   function post(obj) {
+    if (orphaned || !contextAlive()) {
+      markOrphaned();
+      return;
+    }
     try {
       // With no receiver (the service worker asleep during page load) this
       // returns a rejected promise; left unhandled it surfaces as an uncaught
-      // error in the page's own console.
+      // error in the page's own console. An invalidated context rejects with
+      // "Extension context invalidated"; treat it as terminal, not as noise.
       const p = chrome.runtime.sendMessage(obj);
-      if (p && typeof p.catch === "function") p.catch(() => {});
-    } catch {
+      if (p && typeof p.catch === "function") {
+        p.catch((e) => {
+          if (/extension context invalidated|context invalidated/i.test(String((e && e.message) || e))) {
+            markOrphaned();
+          }
+        });
+      }
+    } catch (e) {
+      if (/extension context invalidated|context invalidated/i.test(String((e && e.message) || e))) {
+        markOrphaned();
+      }
       // The extension was reloaded or the context is being torn down.
     }
   }
@@ -573,10 +619,10 @@
 
   let scheduled = null;
   function scheduleScan() {
-    if (scheduled) return;
+    if (scheduled || orphaned) return;
     scheduled = setTimeout(() => {
       scheduled = null;
-      pass();
+      if (!orphaned) pass();
     }, 300);
   }
 
@@ -613,6 +659,7 @@
   }
 
   function onMutations(mutations) {
+    if (orphaned) return;
     for (const m of mutations) {
       if (m.type === "attributes") return scheduleScan();
       if (m.addedNodes && m.addedNodes.length) return scheduleScan();
@@ -620,35 +667,51 @@
   }
 
   function startObserver() {
-    const obs = new MutationObserver(onMutations);
-    obs.observe(document.documentElement || document, {
+    observer = new MutationObserver(onMutations);
+    observer.observe(document.documentElement || document, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ["src", "srcset", "data-src"],
     });
-    return obs;
+    return observer;
   }
 
   // --- Message handling ----------------------------------------------------
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (!msg || !msg.type) return false;
-
-    if (msg.type === "SCAN_NOW") {
-      // Explicit user action or SW re-detection after an expired URL.
-      pass();
-      sendResponse({ ok: true, frameUrl: location.href });
-      return true;
+  function safeReply(sendResponse, value) {
+    try {
+      sendResponse(value);
+    } catch {
+      /* the port closed, or this context is invalidated */
     }
+  }
 
-    if (msg.type === "GET_FRAME_INFO") {
-      sendResponse({ ok: true, pageUrl: location.href, title: document.title, inFrame: window.top !== window });
-      return true;
-    }
+  try {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || !msg.type) return false;
 
-    return false;
-  });
+      if (msg.type === "SCAN_NOW") {
+        // Explicit user action or SW re-detection after an expired URL.
+        if (orphaned || !contextAlive()) {
+          safeReply(sendResponse, { ok: false, error: "extension context invalidated" });
+          return true;
+        }
+        pass();
+        safeReply(sendResponse, { ok: true, frameUrl: location.href });
+        return true;
+      }
+
+      if (msg.type === "GET_FRAME_INFO") {
+        safeReply(sendResponse, { ok: true, pageUrl: location.href, title: document.title, inFrame: window.top !== window });
+        return true;
+      }
+
+      return false;
+    });
+  } catch {
+    /* extension context invalidated at boot */
+  }
 
   // --- Boot ----------------------------------------------------------------
 
@@ -698,7 +761,11 @@
 
   // A few timed passes catch players that build their DOM late.
   let passes = 0;
-  const periodic = setInterval(() => {
+  periodic = setInterval(() => {
+    if (orphaned || !contextAlive()) {
+      markOrphaned();
+      return;
+    }
     pass();
     if (++passes >= 8) clearInterval(periodic);
   }, 1200);

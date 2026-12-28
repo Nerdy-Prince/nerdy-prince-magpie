@@ -7,7 +7,8 @@ Magpie is local-first. It has no server, no analytics, no telemetry and no accou
 All state lives in your own browser profile:
 
 - `chrome.storage.local` — your downloads (job records) and settings (folder, concurrency, live
-  caps). Survives browser restarts so a finished download stays in history.
+  caps, optional exact local endpoint exceptions). Survives browser restarts so a finished download
+  stays in history.
 - `chrome.storage.session` — the per-tab detection list and short-lived bookkeeping (pending
   download handoffs, DNR rule ids). Cleared when the browser closes.
 - **OPFS** (Origin Private File System) — the raw bytes of finished and in-progress downloads,
@@ -16,6 +17,11 @@ All state lives in your own browser profile:
 
 Nothing is uploaded anywhere. The extension makes network requests only to the media URLs it is
 asked to download, and to the pages you visit in order to detect their media.
+
+Magpie does **not** scan local ports, read system proxy configuration, or change VPN/proxy
+settings. Local/loopback endpoints without positive media evidence are ignored so VPN/proxy
+control APIs are not treated as videos; an exact endpoint can be allowlisted by the user in
+Settings.
 
 ## Permissions, and why
 

@@ -22,12 +22,12 @@
 // decides how to place writes; it never learns what a "segment" means.
 // ---------------------------------------------------------------------------
 
-import { parsePlaylist, classifyCodecs, trackKind, defaultAudioRendition, TRACK } from "./hls.mjs";
+import { parsePlaylist, classifyCodecs, trackKind, defaultAudioRendition, isAudioRenditionUrl, TRACK } from "./hls.mjs";
 import { pickBestVariant, hlsDrmReasons } from "./classify.mjs";
 import { segmentIv, decryptAes128 } from "./crypto.mjs";
 import { verifyOutput } from "./verify.mjs";
 import { errorCodeForStatus, ERROR, JobError } from "./job.mjs";
-import { fetchWithTimeout, RETRY_DEFAULTS, readBody, readText, timedChunks } from "./retry.mjs";
+import { fetchWithTimeout, RETRY_DEFAULTS, readBody, readText, timedChunks, sleepAbortable, parseRetryAfter } from "./retry.mjs";
 import { muxTracks, extractSamples, parseTracks, HANDLER } from "./mp4.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -51,12 +51,50 @@ export async function request(url, opts = {}) {
     maxRetries: opts.maxRetries ?? RETRY_DEFAULTS.maxRetries,
     timeoutMs: opts.timeoutMs ?? RETRY_DEFAULTS.timeoutMs,
     baseDelayMs: opts.baseDelayMs ?? RETRY_DEFAULTS.baseDelayMs,
+    maxDelayMs: opts.maxDelayMs ?? RETRY_DEFAULTS.maxDelayMs,
+    maxWaitMs: opts.maxWaitMs ?? RETRY_DEFAULTS.maxWaitMs,
+    deadlineMs: opts.deadlineMs,
     random: opts.random || Math.random,
-    sleep: opts.sleep || sleep,
+    sleepImpl: opts.sleep,
     signal: opts.signal,
     headers: opts.headers || {},
     onRetry: opts.onRetry || (() => {}),
     fetchImpl: opts.fetchImpl || fetch,
+  };
+  const deadline = Number.isFinite(cfg.deadlineMs) ? Date.now() + Math.max(0, cfg.deadlineMs) : null;
+  const pause = async (ms) => {
+    if (cfg.signal && cfg.signal.aborted) throw cancelled();
+    if (ms > cfg.maxWaitMs) {
+      throw new JobError(ERROR.TIMEOUT, `server asked to retry after ${ms}ms (retry limit ${cfg.maxWaitMs}ms)`, {
+        url,
+        retryAfterMs: ms,
+      });
+    }
+    if (deadline != null && Date.now() + ms > deadline) {
+      throw new JobError(ERROR.TIMEOUT, `retry budget exhausted before next attempt (${ms}ms)`, { url });
+    }
+    if (cfg.sleepImpl) {
+      const pending = Promise.resolve(cfg.sleepImpl(ms));
+      if (cfg.signal) {
+        // Even when a test injects a sleep, an abort must interrupt it.
+        await Promise.race([
+          pending,
+          new Promise((_, rej) => {
+            if (cfg.signal.aborted) rej(cancelled());
+            else cfg.signal.addEventListener("abort", () => rej(cancelled()), { once: true });
+          }),
+        ]);
+      } else {
+        await pending;
+      }
+    } else {
+      try {
+        await sleepAbortable(ms, cfg.signal);
+      } catch (e) {
+        if (cfg.signal && cfg.signal.aborted) throw cancelled();
+        throw e;
+      }
+    }
   };
 
   for (let attempt = 1; ; attempt++) {
@@ -71,39 +109,37 @@ export async function request(url, opts = {}) {
         cfg.fetchImpl
       );
     } catch (e) {
-      // A timeout and an explicit cancellation both surface as AbortError on
-      // the underlying request; only the former is retryable, so tell them
-      // apart by whether *our* signal fired.
-      // (fetchWithTimeout reports its own abort as TimeoutError/TIMEOUT.)
-      const timedOut = e && (e.code === ERROR.TIMEOUT || e.name === "TimeoutError" || e.name === "AbortError");
       const externallyAborted = cfg.signal && cfg.signal.aborted;
-      if (timedOut) {
-        if (externallyAborted) throw cancelled();
-        const timeout = new JobError(ERROR.TIMEOUT, `timed out after ${cfg.timeoutMs}ms`, { url });
-        if (attempt > cfg.maxRetries) throw timeout;
-        const delay = backoff(cfg, attempt);
-        cfg.onRetry(attempt, delay, ERROR.TIMEOUT);
-        await cfg.sleep(delay);
-        continue;
-      }
-      const err = new JobError(ERROR.NETWORK, `network error: ${(e && e.message) || e}`, { url });
+      if (externallyAborted) throw cancelled();
+      const timedOut = e && (e.code === ERROR.TIMEOUT || e.name === "TimeoutError" || e.name === "AbortError");
+      const err = timedOut
+        ? new JobError(ERROR.TIMEOUT, `timed out after ${cfg.timeoutMs}ms`, { url })
+        : new JobError(ERROR.NETWORK, `network error: ${(e && e.message) || e}`, { url });
       if (attempt > cfg.maxRetries) throw err;
       const delay = backoff(cfg, attempt);
-      cfg.onRetry(attempt, delay, ERROR.NETWORK);
-      await cfg.sleep(delay);
+      cfg.onRetry(attempt, delay, err.code);
+      await pause(delay);
       continue;
     }
 
     if (res.ok) return res;
 
+    // Discard the unread error body so the connection can be reused / closed.
+    try {
+      if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
+    } catch {
+      /* ignore */
+    }
+
     const code = errorCodeForStatus(res.status);
     const err = new JobError(code, `HTTP ${res.status} for ${url}`, { url, status: res.status });
 
-    // Retry-After is authoritative on 429/503 when present.
+    // Retry-After is authoritative on 429/503 when present. A very long server
+    // wait is refused explicitly instead of being clamped down into a spam loop.
     let delay = null;
     if (res.status === 429 || res.status === 503) {
-      const ra = parseInt(res.headers.get("retry-after"), 10);
-      if (Number.isFinite(ra)) delay = Math.min(ra * 1000, RETRY_DEFAULTS.maxDelayMs);
+      const ra = parseRetryAfter(res.headers.get("retry-after"));
+      if (ra != null) delay = ra;
     }
 
     const transient = res.status === 408 || res.status === 429 || (res.status >= 500 && res.status < 600);
@@ -111,7 +147,7 @@ export async function request(url, opts = {}) {
 
     const wait = delay != null ? delay : backoff(cfg, attempt);
     cfg.onRetry(attempt, wait, code);
-    await cfg.sleep(wait);
+    await pause(wait);
   }
 }
 
@@ -127,9 +163,9 @@ function backoff(cfg, attempt) {
 }
 
 /** Read a whole body, enforcing a sane ceiling so a wrong URL cannot OOM us. */
-async function readAll(res, limit = 64 * 1024 * 1024) {
+async function readAll(res, limit = 64 * 1024 * 1024, signal = null) {
   try {
-    return await readBody(res, limit);
+    return await readBody(res, limit, signal);
   } catch (e) {
     if (e && e.code === "UNSUPPORTED_FORMAT") throw new JobError(ERROR.UNSUPPORTED_FORMAT, e.message);
     throw e;
@@ -160,7 +196,7 @@ async function readAll(res, limit = 64 * 1024 * 1024) {
  * @throws {JobError} DRM | UNSUPPORTED_FORMAT | HTTP_* | KEY_FETCH_FAILED
  */
 export async function resolveHls(playlistUrl, opts = {}) {
-  const text = (u) => request(u, opts).then((r) => readText(r));
+  const text = (u) => request(u, opts).then((r) => readText(r, 8 * 1024 * 1024, opts.signal));
 
   const firstText = await text(playlistUrl);
   const first = parsePlaylist(firstText, playlistUrl);
@@ -168,7 +204,12 @@ export async function resolveHls(playlistUrl, opts = {}) {
   // A media playlist on its own: it is its own variant, with no master to
   // consult for codecs, so what it holds is decided from the bytes at the end.
   if (first.type !== "master") {
-    return finishPlan({ variant: null, master: null, media: first, opts });
+    // A standalone media playlist whose URL names an audio rendition
+    // (`/pl/mp4a/128000/x.m3u8`, `audio.m3u8`, ...) is an audio track, not a
+    // broken video: label it as audio so it is saved as `.m4a`, not a
+    // picture-less `.mp4`.
+    const hinted = isAudioRenditionUrl(playlistUrl) ? TRACK.AUDIO : null;
+    return finishPlan({ variant: null, master: null, media: first, kind: hinted, opts });
   }
 
   if (!first.variants.length) {
@@ -313,7 +354,7 @@ async function fetchKeys(playlists, opts) {
     if (keyBytes[ku]) continue;
     let buf;
     try {
-      buf = await readAll(await request(ku, opts), 1024);
+      buf = await readAll(await request(ku, opts), 1024, opts.signal);
     } catch (e) {
       const msg = e instanceof JobError ? e.message : (e && e.message) || String(e);
       throw new JobError(ERROR.KEY_FETCH_FAILED, `key fetch failed: ${msg}`, { url: ku, cause: e && e.code });
@@ -443,7 +484,7 @@ export async function runHls(plan, store, name, opts = {}) {
     for (const u of plan.init) {
       const id = `init:${u}`;
       if (typeof handle.hasWrite === "function" && (await handle.hasWrite(id))) continue;
-      const buf = await readAll(await request(u, reqOpts));
+      const buf = await readAll(await request(u, reqOpts), 64 * 1024 * 1024, reqOpts.signal);
       await handle.writeAttachment(id, buf);
     }
 
@@ -606,6 +647,21 @@ export async function runLive(plan, store, name, opts = {}) {
         throw err;
       }
       const media = parsePlaylist(text, plan.mediaUrl);
+      // A smart CDN or a rotated proxy may return a playlist for a different
+      // stream / media sequence. Never write an older or unrelated window into
+      // a live recording: reset to the first segment after a long gap is left
+      // to the server, and skip sequences behind what we already wrote.
+      if (media.mediaSequence != null && Number.isFinite(media.mediaSequence)) {
+        const meta = plan._liveMeta || (plan._liveMeta = { lastSeq: Number(media.mediaSequence) - 1, gaps: 0 });
+        if (media.mediaSequence < meta.lastSeq + 1) {
+          const behind = media.mediaSequence < meta.lastSeq - (media.segments.length + 1);
+          if (behind) throw new JobError(ERROR.RANGE_MISMATCH, `live playlist moved backwards (seq ${media.mediaSequence} < ${meta.lastSeq})`);
+        }
+        if (meta.lastSeq >= 0 && media.mediaSequence > meta.lastSeq + 1) {
+          meta.gaps += 1;
+          progress && progress;
+        }
+      }
       if (!media.segments.length) {
         if (!media.isLive) {
           stopReason = "endlist";
@@ -620,13 +676,15 @@ export async function runLive(plan, store, name, opts = {}) {
       if (initUrl && !attachmentsDone.has(initUrl)) {
         const id = `init:${initUrl}`;
         if (!(typeof handle.hasWrite === "function" && (await handle.hasWrite(id)))) {
-          await handle.writeAttachment(id, await readAll(await request(initUrl, reqOpts)));
+          await handle.writeAttachment(id, await readAll(await request(initUrl, reqOpts), 64 * 1024 * 1024, reqOpts.signal));
         }
         attachmentsDone.add(initUrl);
       }
 
+      let lastSeq = -1;
       for (const seg of media.segments) {
         if (seen.has(seg.sequence)) continue;
+        if (Number.isFinite(seg.sequence)) lastSeq = Math.max(lastSeq, seg.sequence);
         if (opts.signal && opts.signal.aborted) {
           stopReason = "aborted";
           break;
@@ -634,7 +692,7 @@ export async function runLive(plan, store, name, opts = {}) {
 
         // A key that rotates mid-stream is fetched the first time it is seen.
         if (seg.key && seg.key.method === "AES-128" && !keyBytes[seg.key.uri]) {
-          const kb = await readAll(await request(seg.key.uri, reqOpts), 1024);
+          const kb = await readAll(await request(seg.key.uri, reqOpts), 1024, reqOpts.signal);
           if (kb.length < 16) throw new JobError(ERROR.KEY_FETCH_FAILED, `key at ${seg.key.uri} is ${kb.length} bytes, need 16`);
           keyBytes[seg.key.uri] = kb.slice(0, 16);
         }
@@ -642,6 +700,9 @@ export async function runLive(plan, store, name, opts = {}) {
         const buf = await fetchSegment(seg, keyBytes, reqOpts);
         await handle.append(buf);
         seen.add(seg.sequence);
+        if (plan._liveMeta && Number.isFinite(seg.sequence)) {
+          plan._liveMeta.lastSeq = Math.max(plan._liveMeta.lastSeq, seg.sequence);
+        }
         written++;
         recorded += seg.duration || 0;
         onSegment(written - 1);
@@ -677,6 +738,7 @@ export async function runLive(plan, store, name, opts = {}) {
       format: plan.format,
       live: true,
       recordedSec: recorded,
+      sequenceGaps: (plan._liveMeta && plan._liveMeta.gaps) || 0,
       stopReason,
     };
   } finally {
@@ -692,7 +754,7 @@ function pollDelay(media) {
 
 /** One segment, decrypted if the playlist asked for it. Shared by both runners. */
 async function fetchSegment(seg, keyBytes, reqOpts) {
-  let buf = await readAll(await request(seg.uri, reqOpts));
+  let buf = await readAll(await request(seg.uri, reqOpts), 64 * 1024 * 1024, reqOpts.signal);
   if (!seg.key) return buf;
   if (seg.key.method !== "AES-128") {
     throw new JobError(ERROR.DRM, `unsupported: DRM (METHOD=${seg.key.method})`);
@@ -969,12 +1031,21 @@ export async function runDirect(url, store, name, opts = {}) {
     const head = await request(url, firstOpts);
     const total = int(head.headers.get("content-length"));
     const acceptRanges = /bytes/i.test(head.headers.get("accept-ranges") || "");
-    const contentRange = /^bytes\s+(\d+)-(\d+)\/(\d+)/i.exec(head.headers.get("content-range") || "");
+    const contentRange = /^bytes\s*=?\s*(\d+)-(\d+)\/(\d+)/i.exec(head.headers.get("content-range") || "");
     // On a 206 the Content-Length is only THIS slice: the resource's true size
     // is the third field of Content-Range. Preferring Content-Length here would
     // make a ranged resume look like an over-long response.
     const fullSize = contentRange ? int(contentRange[3]) : total;
     const rangeStart = contentRange ? int(contentRange[1]) : 0;
+
+    if (have > 0 && contentRange && rangeStart > have) {
+      throw new JobError(ERROR.RANGE_MISMATCH, `server started range at ${rangeStart}, expected ${have}`);
+    }
+    if (have > 0 && contentRange && rangeStart < have) {
+      // Server rewound into bytes we already hold; truncating to the requested
+      // start would duplicate/garble the file. Refuse rather than splice.
+      throw new JobError(ERROR.RANGE_MISMATCH, `server range started at ${rangeStart}, already have ${have}`);
+    }
 
     // We asked for `bytes=have-` and got a 200 with the whole file: the server
     // ignores Range. Truncate first, or we would append a second copy on top of
@@ -1017,7 +1088,7 @@ export async function runDirect(url, store, name, opts = {}) {
     const drain = async (res) => {
       // `timedChunks` gives each read its own idle ceiling: a big file that keeps
       // streaming is fine, a body that goes silent aborts instead of hanging.
-      for await (const chunk of timedChunks(res, reqOpts.timeoutMs)) {
+      for await (const chunk of timedChunks(res, reqOpts.timeoutMs, reqOpts.signal)) {
         await pushChunk(chunk);
       }
       await flushBatch();
@@ -1044,6 +1115,21 @@ async function fillTail(url, handle, start, total, reqOpts, onProgress) {
   let received = start;
   while (received < total) {
     const res = await request(url, { ...reqOpts, headers: { ...(reqOpts.headers || {}), Range: `bytes=${received}-` } });
+    const cr = /^bytes\s*=?\s*(\d+)-(\d+)\/(\d+)/i.exec(res.headers.get("content-range") || "");
+    if (cr) {
+      const crStart = int(cr[1]);
+      const crTotal = int(cr[3]);
+      if (crStart !== received) {
+        throw new JobError(ERROR.RANGE_MISMATCH, `tail range started at ${crStart}, expected ${received}`);
+      }
+      if (total && crTotal !== total) {
+        throw new JobError(ERROR.RANGE_MISMATCH, `resource size changed from ${total} to ${crTotal}`);
+      }
+    } else if (received > 0) {
+      // A tail request must return 206/content-range; a 200 here is a full
+      // body starting at byte 0 and appending it would corrupt the file.
+      throw new JobError(ERROR.RANGE_MISMATCH, "server ignored Range while filling short tail");
+    }
     let added = 0;
     const tailBatch = [];
     let tailLen = 0;
@@ -1057,7 +1143,7 @@ async function fillTail(url, handle, start, total, reqOpts, onProgress) {
       received += out.length;
       onProgress(received, total);
     };
-    for await (const chunk of timedChunks(res, reqOpts.timeoutMs)) {
+    for await (const chunk of timedChunks(res, reqOpts.timeoutMs, reqOpts.signal)) {
       if (!chunk || !chunk.length) continue;
       tailBatch.push(chunk);
       tailLen += chunk.length;

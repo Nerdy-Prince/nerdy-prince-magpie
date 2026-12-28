@@ -26,7 +26,8 @@ import { parsePlaylist } from "../core/hls.mjs";
 import { hlsDrmReasons, pickBestVariant, sortByQuality } from "../core/classify.mjs";
 import { makeFilename } from "../core/name.mjs";
 import { convertTsToMp4, isMpegTs } from "../core/ts.mjs";
-import { remuxMp4ToPlain, isFragmentedMp4 } from "../core/mp4.mjs";
+import { remuxMp4ToPlain, isFragmentedMp4, parseTracks } from "../core/mp4.mjs";
+import { sniffContainer } from "../core/sniff.mjs";
 
 const store = createOpfsStore("magpie");
 
@@ -268,17 +269,12 @@ async function runHlsJob(job, url, outName, signal) {
     });
   }
 
-  const ext = outputExt(plan.format, plan.kind);
   progress(job.id, { state: STATE.VERIFYING, bytes: result.bytesWritten });
-  const verification = await verifyStoreFile(plan.format, outName, result.bytesWritten);
-  if (!verification.ok) {
-    throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${verification.reasons.join("; ")}`, {
-      reasons: verification.reasons,
-    });
-  }
-
-  const converted = await convertStoredToMp4(outName, plan.format, plan.kind, result.bytesWritten);
-  await finalize(job, outName, converted.ext, converted.bytes, signal);
+  const finalized = await verifyAndConvert(outName, plan.format, plan.kind, result.bytesWritten, {
+    jobId: job.id,
+    isHls: true,
+  });
+  await finalize(job, outName, finalized.ext, finalized.bytes, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -351,13 +347,8 @@ async function runDashJob(job, url, outName, signal) {
   }
 
   progress(job.id, { state: STATE.VERIFYING, bytes: result.bytesWritten });
-  const verification = await verifyStoreFile("mp4", outName, result.bytesWritten);
-  if (!verification.ok) {
-    throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${verification.reasons.join("; ")}`);
-  }
-
-  const converted = await convertStoredToMp4(outName, "mp4", "video", result.bytesWritten);
-  await finalize(job, outName, converted.ext, converted.bytes, signal);
+  const finalized = await verifyAndConvert(outName, "mp4", "video", result.bytesWritten, { jobId: job.id });
+  await finalize(job, outName, finalized.ext, finalized.bytes, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -437,15 +428,11 @@ async function runLiveJob(job, url, outName, signal) {
     note: `recorded ${secs}s (${result.segmentsDone} segments) — ${why}`,
   });
 
-  const verification = await verifyStoreFile(plan.format, outName, result.bytesWritten);
-  if (!verification.ok) {
-    throw new JobError(ERROR.VERIFY_FAILED, `recording failed verification: ${verification.reasons.join("; ")}`, {
-      reasons: verification.reasons,
-    });
-  }
-
-  const converted = await convertStoredToMp4(outName, plan.format, plan.kind, result.bytesWritten);
-  await finalize(job, outName, converted.ext, converted.bytes, signal);
+  const finalized = await verifyAndConvert(outName, plan.format, plan.kind, result.bytesWritten, {
+    jobId: job.id,
+    isRecording: true,
+  });
+  await finalize(job, outName, finalized.ext, finalized.bytes, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -465,18 +452,234 @@ async function runDirectJob(job, url, outName, signal) {
 
   if (!result.ok) throw result.error;
 
-  // Verify only formats we can check structurally; other containers are
-  // passed through untouched (no re-encoding, ever).
+  // Sniff what actually arrived, not only what the URL/header claimed: a
+  // server can label a transport stream `.mp4`, or serve one fragmented-MP4
+  // segment under a `.mp4` URL. Conversion (TS/fMP4 -> plain MP4) runs BEFORE
+  // structural verification so the verifier judges the final playable file.
   const fmt = result.format;
-  const verifiable = { mp4: "mp4", m4v: "mp4", mov: "mp4", ts: "ts" }[fmt];
-  if (verifiable) {
+  const kind = job.kind === "audio" ? "audio" : "video";
+  if ({ mp4: 1, m4v: 1, mov: 1, ts: 1 }[fmt]) {
     progress(job.id, { state: STATE.VERIFYING, bytes: result.bytesWritten });
-    const v = await verifyStoreFile(verifiable, outName, result.bytesWritten);
-    if (!v.ok) throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`);
+  }
+  const finalized = await verifyAndConvert(outName, fmt, kind, result.bytesWritten, { jobId: job.id });
+  await finalize(job, outName, finalized.ext, finalized.bytes, signal);
+}
+
+/**
+ * Verify a finished output and normalise its container, in the right order.
+ *
+ * The previous order — verify first, convert second — is what produced
+ * `VERIFY_FAILED: no moov box` for real downloads:
+ *   * a `.mp4` URL that actually serves MPEG-TS, or
+ *   * an HLS/DASH fMP4 download where `EXT-X-MAP` was absent or the first
+ *     segment arrived without its init (the file starts with `styp`/`moof`),
+ *   * or a one-click that resolved to a single media fragment.
+ * The verifier looked at raw bytes before the remuxer had a chance to make a
+ * playable MP4, and even a bare fragment reported the confusing "no moov box".
+ *
+ * Here the bytes are sniffed first:
+ *   - MPEG-TS  -> verified as TS, then remuxed to plain MP4 (if possible);
+ *   - fMP4     -> verified as MP4, then rewritten to plain MP4;
+ *   - plain MP4 -> verified in place, left untouched;
+ *   - bare fMP4 fragment (no moov) -> a clear "only a segment" error, unless
+ *     this was an HLS job whose init segment simply could not be read (then
+ *     the error explains that the stream is missing its init segment);
+ *   - WebM/MKV/FLV/OGG -> passed through, unverified (no structural check).
+ */
+/**
+ * Inspect the opening bytes of a finished MP4 for its tracks. Returns
+ * `{ video, audio }` when a moov was readable, or null when we cannot tell
+ * (e.g. moov at end of a large direct file) — never guess from an unreadable
+ * head and never downgrade a real video to audio.
+ */
+async function storedTrackSummary(outName, size) {
+  try {
+    const head = await readStoreRange(outName, 0, Math.min(Number(size) || 0, 2 * 1024 * 1024));
+    const info = parseTracks(head);
+    if (!info.tracks.length) return null;
+    return { video: !!info.video, audio: !!info.audio, tracks: info.tracks.length };
+  } catch {
+    return null;
+  }
+}
+
+async function guardAgainstAudioOnly(outName, ext, size, kind) {
+  if (ext !== "mp4" || kind === "audio") return { ext, bytes: size };
+  const summary = await storedTrackSummary(outName, size);
+  if (summary && !summary.video && summary.audio) {
+    // A picture-less container must never be delivered as a `.mp4` "video":
+    // that is the "picture does not come, only sound" symptom. Label it as
+    // audio honestly so the user sees what they actually got.
+    console.warn("[magpie] output contains only an audio track; saving as .m4a");
+    return { ext: "m4a", bytes: size };
+  }
+  return { ext, bytes: size };
+}
+
+async function verifyAndConvert(outName, declaredFormat, kind, totalSize, meta = {}) {
+  const fmt = String(declaredFormat || "").toLowerCase();
+  const size = Number(totalSize) || 0;
+  if (!size) throw new JobError(ERROR.VERIFY_FAILED, "output failed verification: empty stream", { reasons: ["empty stream"] });
+
+  const head = await readStoreRange(outName, 0, Math.min(size, 1 * 1024 * 1024));
+  const sniff = sniffContainer(head);
+
+  // --- MPEG-TS ------------------------------------------------------------
+  if (sniff.kind === "ts") {
+    const v = await verifyStoreFile("ts", outName, size);
+    if (!v.ok) {
+      throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`, {
+        reasons: v.reasons,
+      });
+    }
+    const converted = await convertStoredToMp4(outName, "ts", kind, size);
+    return await guardAgainstAudioOnly(outName, converted.ext, converted.bytes, kind);
   }
 
-  const converted = await convertStoredToMp4(outName, fmt, job.kind === "audio" ? "audio" : "video", result.bytesWritten);
-  await finalize(job, outName, converted.ext, converted.bytes, signal);
+  // --- Fragmented MP4 with its init (moov + moof) -------------------------
+  if (sniff.kind === "fmp4") {
+    const v = await verifyStoreFile("mp4", outName, size);
+    if (!v.ok) {
+      throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`, {
+        reasons: v.reasons,
+      });
+    }
+    const original = await readOutBytes(outName).catch(() => null);
+    const converted = await remuxStoredToPlain(outName, size);
+    if (converted) {
+      // A remux that somehow lost its moov must never be handed to the user;
+      // keep the original fMP4 (still playable) instead of failing the job.
+      const check = await verifyStoreFile("mp4", outName, converted);
+      if (!check.ok) {
+        console.warn("[magpie] remuxed file failed verification; keeping the fragmented source", check.reasons);
+        if (original) await restoreBytes(outName, original, size).catch(() => {});
+      } else {
+        return await guardAgainstAudioOnly(outName, "mp4", converted, kind);
+      }
+    }
+    return await guardAgainstAudioOnly(outName, "mp4", size, kind);
+  }
+
+  // --- Plain MP4 (moov present in the sniff window) ------------------------
+  if (sniff.kind === "mp4") {
+    const v = await verifyStoreFile("mp4", outName, size);
+    if (!v.ok) {
+      throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`, {
+        reasons: v.reasons,
+      });
+    }
+    // A fragmented MP4 where moof sat beyond the sniff window: check the file
+    // for moof cheaply via verifyStoreFile's box walk result and convert.
+    if (v.boxes && v.boxes.includes("moof")) {
+      const original = await readOutBytes(outName).catch(() => null);
+      const converted = await remuxStoredToPlain(outName, size);
+      if (converted) {
+        const check = await verifyStoreFile("mp4", outName, converted);
+        if (check.ok) return await guardAgainstAudioOnly(outName, "mp4", converted, kind);
+        console.warn("[magpie] remuxed MP4 failed verification; restoring the fragmented source", check.reasons);
+        if (original) await restoreBytes(outName, original, size).catch(() => {});
+      }
+    }
+    return await guardAgainstAudioOnly(outName, kind === "audio" ? "m4a" : "mp4", size, kind);
+  }
+
+  // --- Bare fragmented-MP4 segment (styp/moof/mdat, NO moov) --------------
+  if (sniff.kind === "mp4-fragment") {
+    throw new JobError(
+      ERROR.UNSUPPORTED_FORMAT,
+      meta.isHls
+        ? "این جریان قطعه‌قطعه (fMP4) است و بخش آغازین (init) آن دریافت نشد؛ از پنل، خودِ پلی‌لیست را دانلود کن"
+        : "این فایل فقط یک قطعهٔ ویدیو است (fMP4 بدون بخش آغازین)؛ باید خودِ پلی‌لیست یا فایل کامل را دانلود کنی"
+    );
+  }
+
+  if (sniff.kind === "html") {
+    throw new JobError(ERROR.UNSUPPORTED_FORMAT, "سرور به‌جای ویدیو یک صفحهٔ HTML برگرداند");
+  }
+
+  // --- Containers we pass through untouched (no re-encode, ever) -----------
+  if (["webm", "mkv", "flv", "ogg"].includes(sniff.kind)) {
+    return { ext: sniff.kind, bytes: size };
+  }
+
+  // --- Unknown magic: fall back to the declared format and the old paths ---
+  if (fmt === "mp4" || fmt === "m4v" || fmt === "mov") {
+    const v = await verifyStoreFile("mp4", outName, size);
+    if (!v.ok) {
+      throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`, {
+        reasons: v.reasons,
+      });
+    }
+    return await guardAgainstAudioOnly(outName, kind === "audio" ? "m4a" : "mp4", size, kind);
+  }
+  if (fmt === "ts") {
+    const v = await verifyStoreFile("ts", outName, size);
+    if (!v.ok) {
+      throw new JobError(ERROR.VERIFY_FAILED, `output failed verification: ${v.reasons.join("; ")}`, {
+        reasons: v.reasons,
+      });
+    }
+    return { ext: "ts", bytes: size };
+  }
+  return { ext: outputExt(fmt, kind), bytes: size };
+}
+
+async function readStoreRange(name, start, end) {
+  const h = await store.open(name);
+  try {
+    if (typeof h.readRange === "function") return await h.readRange(start, end);
+    const all = await h.readAll();
+    return all.slice(start, end);
+  } finally {
+    await h.close().catch(() => {});
+  }
+}
+
+async function readOutBytes(name) {
+  const h = await store.open(name);
+  try {
+    return await h.readAll();
+  } finally {
+    await h.close().catch(() => {});
+  }
+}
+
+/** Rewrite a fragmented MP4 in place to a plain MP4; returns new byte length or 0. */
+async function remuxStoredToPlain(outName, totalSize) {
+  let raw;
+  try {
+    raw = await readOutBytes(outName);
+  } catch {
+    return 0;
+  }
+  if (!raw || !raw.length) return 0;
+  let plain = null;
+  try {
+    plain = remuxMp4ToPlain(raw);
+  } catch (e) {
+    console.warn("[magpie] fragmented MP4 could not be rewritten:", (e && e.message) || e);
+    return 0;
+  }
+  if (!plain || !plain.length) return 0;
+  try {
+    await restoreBytes(outName, plain, totalSize);
+    return plain.byteLength;
+  } catch (e) {
+    console.warn("[magpie] rewritten MP4 could not be stored:", (e && e.message) || e);
+    return 0;
+  }
+}
+
+async function restoreBytes(outName, bytes, fallbackSize) {
+  const h = await store.open(outName);
+  try {
+    if (typeof h.truncateTo === "function") await h.truncateTo(0);
+    else await h.truncate();
+    await h.append(bytes);
+    return bytes.byteLength;
+  } finally {
+    await h.close().catch(() => {});
+  }
 }
 
 /**
@@ -582,7 +785,23 @@ async function verifyStoreFile(kind, name, totalSize) {
   const h = await store.open(name);
   try {
     const size = Number(totalSize) || h.size || 0;
-    return await verifyOutputStream(kind, size, (start, end) => h.readRange(start, end));
+    // Reuse ONE File snapshot for every range read: each getFile() call costs
+    // an OPFS handle open, and a fragmented MP4 has thousands of boxes to walk,
+    // so per-box opens made verification visibly slow on long streams.
+    let file = null;
+    try {
+      file = await h.getFile();
+    } catch {
+      /* fall back to per-call reads */
+    }
+    const readRange =
+      file && typeof file.slice === "function"
+        ? async (start, end) => {
+            const slice = file.slice(start, end == null ? size : end);
+            return new Uint8Array(await slice.arrayBuffer());
+          }
+        : (start, end) => h.readRange(start, end);
+    return await verifyOutputStream(kind, size, readRange);
   } finally {
     await h.close().catch(() => {});
   }
@@ -636,7 +855,7 @@ async function finalize(job, outName, ext, bytesWritten, signal) {
 // lands in the library and downloads like any other job.
 // ---------------------------------------------------------------------------
 
-const captures = new Map(); // jobId -> { handle, name, bytes }
+const captures = new Map(); // jobId -> { handle, name, bytes, nextSeq, seen, failed, closing }
 
 function b64ToBytes(b64) {
   const binary = atob(String(b64 || ""));
@@ -650,7 +869,7 @@ async function captureStart(job) {
   const name = `${job.id}.bin`;
   await store.remove(name).catch(() => {});
   const handle = await store.open(name);
-  captures.set(job.id, { handle, name, bytes: 0 });
+  captures.set(job.id, { handle, name, bytes: 0, nextSeq: 0, seen: new Set(), failed: null, closing: false });
   // Register with the active map so the service worker's reconciler sees this
   // recording as running and never parks it as `interrupted` mid-capture. It is
   // driven by the page, not by a runJob promise, so the controller is inert.
@@ -662,15 +881,35 @@ async function captureStart(job) {
   return { ok: true };
 }
 
-async function captureChunk({ jobId, data }) {
+async function captureChunk({ jobId, data, seq, final }) {
   const entry = captures.get(jobId);
   if (!entry) return { ok: false, error: "no such capture" };
-  const bytes = b64ToBytes(data);
-  if (!bytes.length) return { ok: true };
-  await entry.handle.append(bytes);
+  if (entry.closing) return { ok: false, error: "capture is closing" };
+  if (entry.failed) return { ok: false, error: entry.failed };
+  let bytes;
+  try {
+    bytes = b64ToBytes(data);
+  } catch (e) {
+    entry.failed = `invalid chunk encoding: ${(e && e.message) || e}`;
+    return { ok: false, error: entry.failed };
+  }
+  if (!bytes.length) return { ok: true, seq: seq ?? entry.nextSeq, bytes: entry.bytes };
+  const expected = entry.nextSeq;
+  if (Number.isInteger(seq)) {
+    if (entry.seen.has(seq)) return { ok: false, error: `duplicate capture chunk ${seq}`, duplicate: true };
+    if (seq !== expected) return { ok: false, error: `out-of-order capture chunk ${seq}, expected ${expected}` };
+  }
+  try {
+    await entry.handle.append(bytes);
+  } catch (e) {
+    entry.failed = `could not write chunk: ${(e && e.message) || e}`;
+    return { ok: false, error: entry.failed, bytes: entry.bytes };
+  }
+  if (Number.isInteger(seq)) entry.seen.add(seq);
+  entry.nextSeq = expected + 1;
   entry.bytes += bytes.length;
-  progress(jobId, { bytes: entry.bytes, live: true });
-  return { ok: true };
+  progress(jobId, { bytes: entry.bytes, live: true, segmentsDone: entry.nextSeq });
+  return { ok: true, seq: expected, bytes: entry.bytes, received: entry.nextSeq, final: !!final };
 }
 
 async function captureAbort({ jobId }) {
@@ -678,66 +917,69 @@ async function captureAbort({ jobId }) {
   active.delete(jobId);
   if (!entry) return { ok: true };
   captures.delete(jobId);
-  await entry.handle.close().catch(() => {});
+  await entry.handle.close().catch((e) => {
+    entry.failed = (e && e.message) || String(e);
+  });
   await store.remove(entry.name).catch(() => {});
-  return { ok: true };
+  return { ok: !entry.failed, error: entry.failed || undefined };
 }
 
 async function captureClose(job) {
   const entry = captures.get(job.id);
   active.delete(job.id);
   if (!entry) return { ok: false, error: "no such capture" };
+  if (entry.closing) return { ok: false, error: "capture is already closing" };
+  entry.closing = true;
   captures.delete(job.id);
-  await entry.handle.close().catch(() => {});
-  if (!entry.bytes) {
+  let closeErr = null;
+  try {
+    await entry.handle.close();
+  } catch (e) {
+    closeErr = (e && e.message) || String(e);
+  }
+  if (entry.failed || closeErr) {
+    await store.remove(entry.name).catch(() => {});
+    return { ok: false, error: entry.failed || closeErr || "capture write failed" };
+  }
+  if (!entry.bytes || !entry.nextSeq) {
     await store.remove(entry.name).catch(() => {});
     return { ok: false, error: "nothing was recorded" };
   }
 
   progress(job.id, { state: STATE.FINALIZING, bytes: entry.bytes });
   const fmt = job.format === "mp4" ? "mp4" : "webm";
-  // A MediaRecorder MP4 is fragmented (`moof` boxes) — rewrite it to a plain
-  // MP4 so every player accepts it. A WebM capture is kept as-is.
   let outBytes = entry.bytes;
   let outFormat = fmt;
   if (fmt === "mp4") {
     try {
-      // Only a fragmented MP4 needs rewriting: peek at the opening bytes so a
-      // large recording is not read into memory just to be told it is plain.
-      const h0 = await store.open(entry.name);
-      let head = null;
-      try {
-        if (typeof h0.readRange === "function") head = await h0.readRange(0, Math.min(entry.bytes, 1024 * 1024));
-      } finally {
-        await h0.close().catch(() => {});
-      }
-      if (head && head.length && isFragmentedMp4(head)) {
-        const raw = await readOut(entry.name);
-        if (raw && raw.length && isFragmentedMp4(raw)) {
-          const plain = remuxMp4ToPlain(raw);
-          if (plain && plain.length) {
-            const h2 = await store.open(entry.name);
-            try {
-              if (typeof h2.truncateTo === "function") await h2.truncateTo(0);
-              else await h2.truncate();
-              await h2.append(plain);
-            } finally {
-              await h2.close().catch(() => {});
-            }
-            outBytes = plain.byteLength;
-          }
+      const head = await readStoreRange(entry.name, 0, Math.min(entry.bytes, 1024 * 1024));
+      const sniff = sniffContainer(head);
+      if (sniff.kind === "fmp4" || sniff.kind === "mp4-fragment") {
+        if (sniff.hasMoov) {
+          const plainLen = await remuxStoredToPlain(entry.name, entry.bytes);
+          if (plainLen) outBytes = plainLen;
+        } else {
+          console.warn("[magpie] capture has no moov (started mid-stream); keeping the raw fMP4 capture");
         }
       }
     } catch (e) {
       console.warn("[magpie] capture remux skipped:", (e && e.message) || e);
     }
   }
-  const h = await store.open(entry.name);
   let file;
   try {
-    file = await h.getFile();
-  } finally {
-    await h.close().catch(() => {});
+    const h = await store.open(entry.name);
+    try {
+      file = await h.getFile();
+    } finally {
+      await h.close().catch(() => {});
+    }
+  } catch (e) {
+    return { ok: false, error: `could not read the recording: ${(e && e.message) || e}` };
+  }
+  if (!file || !file.size) {
+    await store.remove(entry.name).catch(() => {});
+    return { ok: false, error: "the recording is empty" };
   }
   const mime = mimeForExt(outFormat);
   const blob = file.slice(0, file.size, mime);
@@ -752,7 +994,7 @@ async function captureClose(job) {
     format: outFormat,
     mime,
   });
-  return { ok: true, format: outFormat, bytes: outBytes || file.size };
+  return { ok: true, format: outFormat, bytes: outBytes || file.size, chunks: entry.nextSeq, partial: !!entry.failed };
 }
 
 // ---------------------------------------------------------------------------

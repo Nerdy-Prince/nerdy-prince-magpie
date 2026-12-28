@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import { readFourcc, readU32 } from "./bytes.mjs";
+import { sniffContainer } from "./sniff.mjs";
 
 export const TS_PACKET_SIZE = 188;
 
@@ -116,12 +117,15 @@ export function parseMp4Boxes(bytes) {
   }
 
   const hasMoov = boxes.some((x) => x.type === "moov");
+  const hasFtyp = boxes.some((x) => x.type === "ftyp");
+  const hasMdat = boxes.some((x) => x.type === "mdat");
+  const hasMoof = boxes.some((x) => x.type === "moof");
   if (!hasMoov) reasons.push("no moov box");
-  if (!boxes.some((x) => x.type === "mdat") && !boxes.some((x) => x.type === "moof")) {
+  if (!hasMdat && !hasMoof) {
     reasons.push("no mdat/moof box (no media data)");
   }
 
-  return { ok: reasons.length === 0, boxes, reasons, hasMoov };
+  return { ok: reasons.length === 0, boxes, reasons, hasMoov, hasFtyp, hasMdat, hasMoof };
 }
 
 /** High-level dispatcher used by the pipeline. */
@@ -185,6 +189,27 @@ export async function verifyOutputStream(kind, totalSize, readRange) {
   }
 
   if (kind === "mp4") {
+    // First identify what the file actually is from its opening bytes. A file
+    // that is really MPEG-TS or WebM/HTML mislabelled as MP4 explains itself
+    // clearly ("no moov box" alone sent people hunting for a corrupt MP4 when
+    // the file was a segment or an error page).
+    let sniff = null;
+    try {
+      const head = await readRange(0, Math.min(SIZE, 64 * 1024));
+      sniff = sniffContainer(head);
+    } catch {
+      /* fall back to the box walk */
+    }
+    if (sniff && sniff.kind === "ts") {
+      return { ok: false, format: "mp4", reasons: ["file is MPEG-TS, not MP4"], boxes: [], sniff };
+    }
+    if (sniff && sniff.kind === "empty") {
+      return { ok: false, format: "mp4", reasons: ["empty stream"], boxes: [], sniff };
+    }
+    if (sniff && ["webm", "mkv", "flv", "ogg", "html"].includes(sniff.kind)) {
+      return { ok: false, format: "mp4", reasons: [`file is ${sniff.kind}, not MP4`], boxes: [], sniff };
+    }
+
     // Walk top-level box headers by reading only 16 bytes per box (size+type,
     // plus a 64-bit largesize when present). This visits every box boundary but
     // reads a few dozen bytes each, never the payload.
@@ -229,11 +254,20 @@ export async function verifyOutputStream(kind, totalSize, readRange) {
       off += size;
     }
     const hasMoov = boxes.some((x) => x.type === "moov");
-    if (!hasMoov) reasons.push("no moov box");
-    if (!boxes.some((x) => x.type === "mdat") && !boxes.some((x) => x.type === "moof")) {
+    const hasMdat = boxes.some((x) => x.type === "mdat");
+    const hasMoof = boxes.some((x) => x.type === "moof");
+    if (!hasMoov) {
+      const fragmentOnly = hasMoof && !hasMoov;
+      reasons.push(
+        fragmentOnly
+          ? "no moov box (this is a single fragmented-MP4 segment, not a complete video)"
+          : "no moov box"
+      );
+    }
+    if (!hasMdat && !hasMoof) {
       reasons.push("no mdat/moof box (no media data)");
     }
-    return { ok: reasons.length === 0, format: "mp4", reasons, boxes: boxes.map((x) => x.type) };
+    return { ok: reasons.length === 0, format: "mp4", reasons, boxes: boxes.map((x) => x.type), hasMoov, hasMoof, hasMdat };
   }
 
   return { ok: false, format: kind, reasons: [`unknown output format ${kind}`] };

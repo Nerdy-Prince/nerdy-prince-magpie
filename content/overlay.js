@@ -42,13 +42,15 @@
   /** Don't let more than this many clusters exist at once. */
   const MAX_VIDEOS = 24;
   /**
-   * The video must cover at least this fraction of what could be on screen to
-   * earn the controls: ≥85% of the video when it is smaller than the window, or
-   * ≥85% of the window when the video is bigger than it. Below this the whole
-   * cluster fades away — a control floating over a mostly-off-screen video reads
-   * as a bug.
+   * The video must be *meaningfully* visible to earn the controls: at least
+   * 25% of what could be on screen (clamped to the video's own box when the
+   * video is smaller than the window). It used to be 85%, which hid the
+   * buttons on X's current layout — the video sits beside a sidebar and
+   * under a header, so a normal in-view video never covered 85% of the
+   * viewport and the buttons almost never appeared. A control over a
+   * half-scrolled-away video still fades out cleanly.
    */
-  const MIN_COVERAGE = 0.85;
+  const MIN_COVERAGE = 0.25;
   /** IntersectionObserver steps, so our own coverage check is re-run as a video
    *  scrolls in and out. The callback is a *trigger* only; we compute the truth. */
   const THRESHOLDS = Array.from({ length: 21 }, (_, i) => i / 20);
@@ -61,15 +63,64 @@
   // The "hidden" preference is per browser, not per page: a user who hid the
   // buttons once means it everywhere.
   let hidden = false;
+  /**
+   * True once this content script's extension context has gone stale (the
+   * extension was reloaded/updated while this page stayed open). Chrome throws
+   * "Extension context invalidated" from every chrome.* call in an orphaned
+   * script; touching chrome.runtime.lastError inside a callback can throw too.
+   * We detect it once, stop the page-side UI work, and tell the user to
+   * refresh the page instead of surfacing a raw English exception.
+   */
+  let orphaned = false;
+  const INVALIDATED_RE = /extension context invalidated|context invalidated/i;
+  const refreshMsg = "اکستنشن به‌روزرسانی شد؛ صفحه را یک‌بار رفرش کن";
+
+  function markOrphaned() {
+    if (orphaned) return;
+    orphaned = true;
+    try {
+      mo.disconnect();
+    } catch {
+      /* ignore */
+    }
+    clearInterval(measureTimer);
+    for (const entry of live.values()) {
+      try {
+        entry.io?.disconnect();
+        entry.ro?.disconnect();
+        entry.frame.style.display = "none";
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function isAlive() {
+    if (orphaned) return false;
+    try {
+      return !!(chrome && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
   try {
     chrome.storage.local.get(HIDE_KEY, (v) => {
-      hidden = !!(v && v[HIDE_KEY]);
-      paintAll();
+      try {
+        hidden = !!(v && v[HIDE_KEY]);
+        paintAll();
+      } catch {
+        /* extension reloaded */
+      }
     });
     chrome.storage.onChanged?.addListener((changes, area) => {
-      if (area !== "local" || !changes[HIDE_KEY]) return;
+      if (orphaned || area !== "local" || !changes[HIDE_KEY]) return;
       hidden = !!changes[HIDE_KEY].newValue;
-      paintAll();
+      try {
+        paintAll();
+      } catch {
+        /* ignore */
+      }
     });
   } catch {
     /* extension reloaded */
@@ -81,22 +132,54 @@
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        if (!isAlive()) {
+          markOrphaned();
+          resolve({ ok: false, invalidated: true, error: refreshMsg });
+          return;
+        }
         resolve({ ok: false, error: "timeout" });
       }, timeoutMs);
+      if (!isAlive()) {
+        settled = true;
+        clearTimeout(timer);
+        markOrphaned();
+        resolve({ ok: false, invalidated: true, error: refreshMsg });
+        return;
+      }
       try {
         chrome.runtime.sendMessage(message, (reply) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          const err = chrome.runtime.lastError;
-          if (err) resolve({ ok: false, error: err.message || String(err) });
-          else resolve(reply === undefined ? { ok: false, error: "no response" } : reply);
+          let err = null;
+          try {
+            err = chrome.runtime.lastError;
+          } catch (e) {
+            err = e;
+          }
+          if (err) {
+            const text = (err && err.message) || String(err);
+            if (INVALIDATED_RE.test(text)) {
+              markOrphaned();
+              resolve({ ok: false, invalidated: true, error: refreshMsg });
+              return;
+            }
+            resolve({ ok: false, error: text });
+          } else {
+            resolve(reply === undefined ? { ok: false, error: "no response" } : reply);
+          }
         });
       } catch (e) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ ok: false, error: (e && e.message) || String(e) });
+        const text = (e && e.message) || String(e);
+        if (INVALIDATED_RE.test(text) || /receiving end does not exist/i.test(text)) {
+          markOrphaned();
+          resolve({ ok: false, invalidated: true, error: refreshMsg });
+          return;
+        }
+        resolve({ ok: false, error: text });
       }
     });
   }
@@ -460,8 +543,21 @@
     } catch {
       /* ignore */
     }
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    const visW = Math.max(0, Math.min(vr.right, vw) - Math.max(vr.left, 0));
+    const visH = Math.max(0, Math.min(vr.bottom, vh) - Math.max(vr.top, 0));
+    const visibleArea = visW * visH;
+    const videoArea = Math.max(1, vr.width * vr.height);
+    const fitsViewport = vr.width <= vw && vr.height <= vh;
+    // A player that fits in the viewport keeps controls while essentially all of
+    // it is in view; a half-scrolled-away small player hides them. Oversized
+    // players only need to cover a quarter of the viewport.
+    const visibleEnough = fitsViewport
+      ? visibleArea / videoArea >= 0.85
+      : coverageOf(vr) >= MIN_COVERAGE;
     const big = vr.width >= MIN_W && vr.height >= MIN_H && visibleStyle;
-    const show = big && !paused && coverageOf(vr) >= MIN_COVERAGE;
+    const show = big && !paused && visibleEnough;
 
     // Write geometry only when it actually moved — avoids needless style recalc.
     if (anchor && anchor.isConnected) {
@@ -490,6 +586,10 @@
     }
 
     const want = show ? "1" : "0";
+    // Keep the last visibility decision inspectable by diagnostics/tests without
+    // changing the rendered DOM contract.
+    entry.host.dataset.npShow = want;
+    entry.host.dataset.npCov = String(Math.round(coverageOf(vr) * 1000) / 1000);
     if (entry.frame.getAttribute("data-show") !== want) entry.frame.setAttribute("data-show", want);
   }
 
@@ -510,8 +610,9 @@
 
   function persistHidden(value) {
     hidden = value;
+    if (!isAlive()) return;
     try {
-      chrome.storage.local.set({ [HIDE_KEY]: value });
+      try { const p = chrome.storage.local.set({ [HIDE_KEY]: value }); if (p && p.catch) p.catch(() => {}); } catch { /* ignore */ }
     } catch {
       /* extension reloaded */
     }
@@ -564,7 +665,7 @@
       const poster = video.poster || video.getAttribute("poster") || "";
       const m = /(\d{8,})/.exec(poster);
       if (m) return m[1];
-      const attrs =
+      const labelled =
         (video.getAttribute("data-title") || "") +
         " " +
         (video.getAttribute("title") || "") +
@@ -573,15 +674,67 @@
         " " +
         (video.getAttribute("data-media-id") || "") +
         " " +
-        (video.getAttribute("data-video-id") || "");
-      const t = /(\d{8,})/.exec(attrs);
+        (video.getAttribute("data-video-id") || "") +
+        " " +
+        (video.getAttribute("data-content-id") || "") +
+        " " +
+        (video.getAttribute("data-item-id") || "");
+      const t = /(\d{8,})/.exec(labelled);
       if (t) return t[1];
+      // A non-numeric content id the page put on the element (e.g. `vid_ab12`).
+      for (const attr of ["data-media-id", "data-video-id", "data-content-id", "data-item-id"]) {
+        const raw = (video.getAttribute(attr) || "").trim();
+        if (raw.length >= 5 && /^[A-Za-z0-9_-]+$/.test(raw)) return raw;
+      }
+      // One stable random id per element: it is how the background remembers
+      // which stream this exact element resolved to on an earlier click.
       if (!video.dataset.npMagpieKey) {
-        video.dataset.npMagpieKey = `v${Math.random().toString(36).slice(2, 10)}`;
+        video.dataset.npMagpieKey = `el-${Math.random().toString(36).slice(2, 10)}`;
       }
       return video.dataset.npMagpieKey;
     } catch {
       return "";
+    }
+  }
+
+  /**
+   * Media files the page has fetched very recently (Resource Timing, newest
+   * first). A blob: player pulls its real stream (playlist/first segment) in
+   * the few seconds around `play`; the share of entries whose transfer had
+   * overlapped the element's own play is the strongest page-side hint about
+   * which stream belongs to this exact `<video>`.
+   *
+   * Note: `performance.getEntriesByType("resource")` is readable by content
+   * scripts (unlike the PerformanceResourceTiming buffer internals) — no page
+   * hook, no MAIN-world injection, so it also works under strict page CSPs.
+   */
+  function recentMediaUrls(since, max = 8) {
+    const out = [];
+    try {
+      const entries = performance.getEntriesByType("resource") || [];
+      const floor = Math.max(entries.length - 400, 0);
+      const cutoff = since > 0 ? since - 500 : 0;
+      for (let i = entries.length - 1; i >= floor; i -= 1) {
+        const e = entries[i];
+        const name = e && e.name;
+        if (!name || !/^https?:/i.test(name)) continue;
+        if (!/\.(m3u8|mpd|mp4|webm|mkv|mov|m4v|ts|m4s)(?:[?#]|$)/i.test(name)) continue;
+        if (e.initiatorType === "img" || e.initiatorType === "css") continue;
+        if (cutoff && e.startTime < cutoff - performance.timeOrigin) continue;
+        if (!out.includes(name)) out.push(name);
+        if (out.length >= max) break;
+      }
+    } catch {
+      /* performance API unavailable */
+    }
+    return out;
+  }
+  /** Epoch-ms of the last time this element started playing in this page. */
+  function lastPlayAtOf(v) {
+    try {
+      return Number(v.dataset.npMagpiePlayAt) || 0;
+    } catch {
+      return 0;
     }
   }
 
@@ -603,6 +756,9 @@
     } catch {
       /* ignore */
     }
+    // The most recent media request this page made (playlist/media file) is
+    // the best hint for a blob: player when the scan cannot match by id.
+    const recent = recentMediaUrls(lastPlayAtOf(v));
     let reply;
     try {
       reply = await send({
@@ -615,12 +771,23 @@
               v.getAttribute("aria-label") ||
               v.getAttribute("data-title") ||
               v.getAttribute("data-media-id") ||
-              v.getAttribute("data-video-id"))) ||
+              v.getAttribute("data-video-id") ||
+              v.getAttribute("data-content-id") ||
+              v.getAttribute("data-item-id"))) ||
           "",
         src: v.currentSrc || v.src || "",
+        blobSrc: /^blob:/i.test(v.currentSrc || v.src || "") ? v.currentSrc || v.src || "" : "",
         sources,
+        recent,
         poster: v.poster || "",
         blobKey: blobKeyOf(v),
+        elId: v.dataset.npMagpieKey || "",
+        play: {
+          currentTime: Number.isFinite(v.currentTime) ? v.currentTime : 0,
+          duration: Number.isFinite(v.duration) ? v.duration : 0,
+          lastPlayAt: lastPlayAtOf(v),
+          paused: !!v.paused,
+        },
         duration: Number.isFinite(v.duration) ? v.duration : 0,
       });
     } finally {
@@ -710,11 +877,10 @@
       return;
     }
     if (!stream.getVideoTracks || !stream.getVideoTracks().length) {
-      entry.say("تصویری برای ضبط یافت نشد");
+      entry.say("تصویری برای ضبط نشد");
       return;
     }
     const hasAudio = !!(stream.getAudioTracks && stream.getAudioTracks().length);
-
     const mime = pickMime(hasAudio);
     const open = await send({
       type: "CAPTURE_START",
@@ -736,7 +902,17 @@
       return;
     }
 
-    const state = { jobId: open.jobId, recorder, chunks: 0, startedAt: Date.now(), pending: Promise.resolve() };
+    const state = {
+      jobId: open.jobId,
+      recorder,
+      chunks: 0,
+      nextSeq: 0,
+      sentSeqs: new Set(),
+      startedAt: Date.now(),
+      pending: Promise.resolve(),
+      failed: null,
+      stopping: null,
+    };
     entry.recState = state;
     entry.rec.setAttribute("data-on", "1");
     entry.rec.title = "توقف و ذخیرهٔ ضبط";
@@ -754,23 +930,64 @@
       }
     }, 500);
 
+    const failState = (reason, msg) => {
+      if (state.failed) return;
+      state.failed = msg || reason || "capture write failed";
+      entry.say(`ضبط با خطا متوقف شد: ${state.failed}`);
+    };
+
+    const sendChunk = async (blob, final = false) => {
+      if (!blob || !blob.size) return true;
+      let b64 = "";
+      try {
+        b64 = await blobToBase64(blob);
+      } catch (e) {
+        failState("encode", `تبدیل قطعهٔ ضبط ناموفق بود (${(e && e.message) || e || "error"})`);
+        return false;
+      }
+      if (!b64) {
+        failState("encode", "قطعهٔ خالی از ضبط دریافت شد");
+        return false;
+      }
+      const seq = state.nextSeq;
+      const reply = await send(
+        { type: "CAPTURE_CHUNK", jobId: state.jobId, data: b64, seq, final },
+        30000
+      );
+      if (!reply || reply.ok !== true) {
+        failState("chunk", (reply && reply.error) || "ذخیرهٔ قطعهٔ ضبط ناموفق بود");
+        return false;
+      }
+      state.nextSeq += 1;
+      state.chunks = state.nextSeq;
+      state.sentSeqs.add(seq);
+      return true;
+    };
+
     recorder.ondataavailable = (event) => {
       if (!event.data || !event.data.size) return;
-      // Serialise the uploads so the sink receives chunks in order.
-      state.pending = state.pending.then(async () => {
-        const b64 = await blobToBase64(event.data).catch(() => "");
-        if (!b64) return;
-        state.chunks += 1;
-        await send({ type: "CAPTURE_CHUNK", jobId: state.jobId, data: b64 }, 30000);
-      });
+      if (state.failed) return;
+      // Serialise uploads so chunks arrive in sequence and a single failed
+      // write poisons the session instead of being silently dropped.
+      state.pending = state.pending
+        .then(() => sendChunk(event.data))
+        .catch((e) => {
+          failState("queue", (e && e.message) || String(e));
+        });
     };
     recorder.onerror = (event) => {
       const why = (event && event.error && event.error.name) || "";
-      entry.say(why ? `ضبط با خطا متوقف شد (${why})` : "ضبط با خطا متوقف شد");
-      // A recorder that errored cannot produce a file: close the sink so the job
-      // does not sit open forever.
+      failState("recorder", why ? `خطای ضبط (${why})` : "خطای ضبط");
       void stopRecord(entry, "error");
     };
+    stream.getVideoTracks().forEach((track) => {
+      track.addEventListener("ended", () => {
+        if (!state.failed && entry.recState === state) {
+          entry.say("پایان جریان تصویر؛ ضبط در حال ذخیره است");
+          void stopRecord(entry, "track-ended");
+        }
+      }, { once: true });
+    });
 
     try {
       recorder.start(2000);
@@ -788,6 +1005,7 @@
   function stopRecord(entry, reason) {
     const state = entry.recState;
     if (!state) return Promise.resolve();
+    if (state.stopping) return state.stopping;
     entry.recState = null;
     clearInterval(state.timer);
     entry.rec.removeAttribute("data-on");
@@ -797,13 +1015,29 @@
     const t = entry.rec.querySelector(".time");
     if (t) t.remove();
 
-    return new Promise((resolve) => {
+    state.stopping = new Promise((resolve) => {
       const finish = async () => {
-        // Let any in-flight chunk uploads settle before closing the sink.
+        // Let the last dataavailable flush through the same ordered chain, then
+        // finalize only once the sink has acknowledged every chunk.
         await state.pending.catch(() => {});
-        const closed = await send({ type: "CAPTURE_CLOSE", jobId: state.jobId }, 60000);
+        let closed;
+        if (state.failed) {
+          closed = await send({ type: "CAPTURE_ABORT", jobId: state.jobId }, 60000).catch(() => null);
+          entry.say(`ذخیره نشد: ${state.failed}`);
+          try {
+            state.recorder && state.recorder.stream && state.recorder.stream.getTracks &&
+              state.recorder.stream.getTracks().forEach((tr) => { try { tr.stop(); } catch { /* ignore */ } });
+          } catch { /* ignore */ }
+          resolve();
+          return;
+        }
+        closed = await send({ type: "CAPTURE_CLOSE", jobId: state.jobId }, 60000).catch((e) => ({
+          ok: false,
+          error: (e && e.message) || String(e),
+        }));
+        const ok = !!(closed && closed.ok);
         entry.say(
-          closed && closed.ok
+          ok
             ? `ضبط ذخیره شد (${state.chunks} قطعه)`
             : (closed && closed.error) || "ذخیرهٔ ضبط ممکن نشد"
         );
@@ -811,16 +1045,24 @@
       };
       const rec = state.recorder;
       if (rec && rec.state !== "inactive") {
-        rec.onstop = () => void finish();
+        let stopped = false;
+        const onStop = () => {
+          if (stopped) return;
+          stopped = true;
+          void finish();
+        };
+        rec.addEventListener("stop", onStop, { once: true });
+        rec.addEventListener("error", onStop, { once: true });
         try {
           rec.stop();
         } catch {
-          void finish();
+          onStop();
         }
       } else {
         void finish();
       }
     });
+    return state.stopping;
   }
 
   // -------------------------------------------------------------------------
@@ -855,7 +1097,9 @@
     }, 400);
   }
 
-  const mo = new MutationObserver(() => scheduleScan());
+  const mo = new MutationObserver(() => {
+    if (!orphaned) scheduleScan();
+  });
   try {
     mo.observe(document.documentElement || document, { childList: true, subtree: true });
   } catch {
@@ -866,6 +1110,10 @@
   // anchoring inside the content is that scrolling needs no JS at all. We only
   // re-measure on things that can change the layout or the visibility gate.
   window.addEventListener("resize", () => measureAll(), { passive: true });
+  // Visibility (not geometry) depends on scroll: the host is anchored in document
+  // flow, so it moves natively, but the coverage gate must be re-evaluated when
+  // the viewport crosses the video edge.
+  window.addEventListener("scroll", () => measureAll(), { passive: true });
   document.addEventListener("visibilitychange", () => {
     paused = document.hidden;
     if (!paused) {
@@ -896,12 +1144,33 @@
     )
   );
 
+  // Track when a video actually starts playing; the Resource Timing window of
+  // a blob: player's stream requests lines up with this timestamp.
+  document.addEventListener(
+    "play",
+    (e) => {
+      const t = e.target;
+      if (t && t.tagName === "VIDEO") {
+        try {
+          t.dataset.npMagpiePlayAt = String(Date.now());
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+    true
+  );
+
   // A low-frequency safety net: catches exotic layouts (sticky bars, internal
   // scrollers, page animations moving the video) that shift the video without a
   // resize or mutation. It only writes when a value actually changed, so it is a
   // no-op the rest of the time — and it never runs on scroll (scrolling needs no
   // JS at all, because the host is anchored inside the content).
-  setInterval(() => {
+  const measureTimer = setInterval(() => {
+    if (orphaned) {
+      clearInterval(measureTimer);
+      return;
+    }
     if (!document.hidden) measureAll();
   }, 250);
 
@@ -909,7 +1178,66 @@
   scheduleScan();
   let passes = 0;
   const periodic = setInterval(() => {
+    if (orphaned) {
+      clearInterval(periodic);
+      return;
+    }
     scan();
     if (++passes >= 10) clearInterval(periodic);
   }, 1500);
+
+  // ---- PROBE_PLAY: short play nudge for one-click target resolution --------
+  // When the service worker cannot prove which stream belongs to the clicked
+  // blob: element, it asks this frame to play that exact element for ~1.5 s so
+  // the player fetches its playlist and the network observer sees it. The
+  // element's previous play/pause state is restored.
+  try {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || msg.type !== "PROBE_PLAY") return false;
+      if (orphaned || !isAlive()) return false;
+      let target = null;
+      const want = String(msg.blobKey || "");
+      for (const [v, entry] of live) {
+        if (!entry || !v.isConnected) continue;
+        if (want && blobKeyOf(v) === want) {
+          target = v;
+          break;
+        }
+      }
+      // No matching element in this frame: stay silent so another frame (an
+      // iframe player) can answer the same tab-wide message.
+      if (!target) return false;
+      const wasPaused = target.paused;
+      let started = false;
+      try {
+        const p = target.play();
+        if (p && typeof p.then === "function") {
+          p.then(
+            () => {
+              /* playing */
+            },
+            () => {}
+          );
+        }
+        started = true;
+      } catch {
+        /* autoplay refused */
+      }
+      setTimeout(() => {
+        try {
+          if (wasPaused && !target.paused) target.pause();
+        } catch {
+          /* ignore */
+        }
+      }, 1500);
+      try {
+        sendResponse({ ok: started, playing: started && !wasPaused });
+      } catch {
+        /* port closed */
+      }
+      return true;
+    });
+  } catch {
+    /* extension context invalidated */
+  }
 })();

@@ -168,8 +168,11 @@ export function resolveBrowser() {
     "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
     `${process.env.HOME || ""}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`,
+    // Branded Google Chrome 135+ ignores --load-extension/--disable-extensions-except
+    // (Chrome for Testing and Chromium still allow it), so it is the last resort
+    // only when no compatible build is available.
+    "/usr/bin/google-chrome",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   ];
   const found = candidates.find((p) => p && fs.existsSync(p));

@@ -29,7 +29,7 @@
  */
 
 import { createPlayer } from "./player.mjs";
-import { parsePlaylist } from "../core/hls.mjs";
+import { parsePlaylist, isAudioRenditionUrl } from "../core/hls.mjs";
 import { KIND, classify, extOf, isAudioOnlyExt } from "../core/classify.mjs";
 import { grabFrame, sceneTimes } from "./frames.mjs";
 
@@ -240,6 +240,8 @@ const el = {
   concurrency: $("concurrency"),
   concurrencyOut: $("concurrency-out"),
   liveCap: $("live-cap"),
+  localExceptions: $("local-exceptions"),
+  networkStatus: $("network-status"),
   clearHistory: $("clear-history"),
   historyToggle: $("history-toggle"),
   preview: $("preview"),
@@ -271,7 +273,12 @@ let scanPending = 0;
  *  than "waiting for an address". */
 let scanPreparing = 0;
 let jobs = [];
-let settings = { subfolder: "Magpie", concurrency: 4, liveMaxSec: 0 };
+let settings = { subfolder: "Magpie", concurrency: 4, liveMaxSec: 0, localExceptions: [] };
+let scanReqSeq = 0;
+let jobsReqSeq = 0;
+let jobsBootstrapped = false;
+let lastScanVersion = "";
+let lastScanTab = -1;
 
 let scanBusy = false;
 let scanBusyAt = 0;
@@ -290,6 +297,7 @@ const jobRows = new Map();
 
 /** Coalesces a burst of scan updates into a single render. */
 let itemsFrame = 0;
+let itemsFallback = 0;
 
 /** The id of the divider row that separates the live list from the parked
  *  shelf. It is not an item, but it lives in the same <ul> so ordering stays
@@ -341,19 +349,70 @@ let previewReturnFocus = null;
 // Small helpers
 // ---------------------------------------------------------------------------
 
+// The extension was reloaded/updated while this panel page stayed open: every
+// chrome.* call now throws "Extension context invalidated". Reporting that raw
+// English exception in the status bar confused the user; map it once to a
+// clear instruction and stop pretending the panel still works.
+const INVALIDATED_RE = /extension context invalidated|context invalidated/i;
+const CONTEXT_LOST_MSG = "اکستنشن به‌روزرسانی شد؛ این پنجره را ببند و دوباره باز کن";
+
+let contextLost = false;
+function noteContextLost() {
+  if (contextLost) return;
+  contextLost = true;
+  try {
+    peekStop();
+    closePreview();
+  } catch {
+    /* ignore */
+  }
+  document.body.classList.add("is-stale");
+  setText(el.engineStatus, CONTEXT_LOST_MSG);
+}
+
+function contextAlive() {
+  if (contextLost) return false;
+  try {
+    return !!(globalThis.chrome && chrome.runtime && chrome.runtime.id);
+  } catch {
+    return false;
+  }
+}
+
 function send(message) {
   return new Promise((resolve) => {
+    if (!contextAlive()) {
+      resolve({ ok: false, invalidated: true, error: CONTEXT_LOST_MSG });
+      return;
+    }
     try {
       chrome.runtime.sendMessage(message, (reply) => {
-        const err = chrome.runtime.lastError;
+        let err = null;
+        try {
+          err = chrome.runtime.lastError;
+        } catch (e) {
+          err = e;
+        }
         if (err) {
-          resolve({ ok: false, error: err.message || String(err) });
+          const text = (err && err.message) || String(err);
+          if (INVALIDATED_RE.test(text)) {
+            noteContextLost();
+            resolve({ ok: false, invalidated: true, error: CONTEXT_LOST_MSG });
+            return;
+          }
+          resolve({ ok: false, error: text });
           return;
         }
         resolve(reply === undefined ? { ok: false, error: "no response" } : reply);
       });
     } catch (e) {
-      resolve({ ok: false, error: (e && e.message) || String(e) });
+      const text = (e && e.message) || String(e);
+      if (INVALIDATED_RE.test(text)) {
+        noteContextLost();
+        resolve({ ok: false, invalidated: true, error: CONTEXT_LOST_MSG });
+        return;
+      }
+      resolve({ ok: false, error: text });
     }
   });
 }
@@ -511,6 +570,79 @@ function isPlaylistItem(item) {
  * DRM is the one deliberate exception: it does have a URL, it is genuinely on
  * the page, and the row exists to say *why* it cannot be saved.
  */
+
+/** Shared long numeric media id (Twitter's amplify_video id, etc.). */
+function sharedMediaId(a, b) {
+  const ia = String(a || "").match(/\d{8,}/g) || [];
+  for (const t of ia) if (String(b || "").includes(t)) return true;
+  return false;
+}
+
+/** Directory of a URL's path, with trailing slash. */
+function urlDir(url) {
+  try {
+    const u = new URL(url, "https://local.invalid/");
+    return `${u.origin}${u.pathname.replace(/\/[^/]*$/, "/")}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Is there a non-audio HLS playlist in the scan that is this rendition's full
+ * video (same media id or an ancestor directory)?
+ */
+function hasNonAudioPlaylistSibling(item) {
+  if (!item || !item.url) return false;
+  const dir = urlDir(item.url);
+  for (const other of scanItems) {
+    if (!other || other === item || other.placeholder || !other.url) continue;
+    if (other.kind !== KIND.HLS) continue;
+    if (other.audioOnly || other.audioRendition || isAudioRenditionUrl(other.url)) continue;
+    const od = urlDir(other.url);
+    if (sharedMediaId(item.url, other.url)) return true;
+    // Same folder (`master.m3u8` + `audio.m3u8`) or an ancestor folder
+    // (`/video/` beside `/audio/`) both mean the full video playlist is here.
+    if (od && dir && (dir === od || dir.startsWith(od))) return true;
+  }
+  return false;
+}
+
+/** Is there a non-audio HLS playlist in an ancestor folder of this playlist? */
+function hasMasterAncestorPlaylist(item) {
+  if (!item || !item.url) return false;
+  const dir = urlDir(item.url);
+  if (!dir) return false;
+  for (const other of scanItems) {
+    if (!other || other === item || other.placeholder || !other.url) continue;
+    if (other.kind !== KIND.HLS) continue;
+    if (other.audioOnly || other.audioRendition || isAudioRenditionUrl(other.url)) continue;
+    const od = urlDir(other.url);
+    if (!od || od === dir) continue;
+    // Ancestor directory (the master lives at a shallower path) and same host.
+    if (dir.startsWith(od)) return true;
+  }
+  return false;
+}
+
+/** A sibling master/index manifest in the same folder takes precedence over child playlists. */
+function hasMasterSiblingPlaylist(item) {
+  if (!item || !item.url) return false;
+  const dir = urlDir(item.url);
+  const name = fileNameOf(item.url).toLowerCase();
+  const looksChild = /^(video|audio|stream|low|mid|high|v0|v1|v2)\b/i.test(name) || /\b(video|audio)\b/i.test(name);
+  if (!looksChild) return false;
+  for (const other of scanItems) {
+    if (!other || other === item || other.placeholder || !other.url) continue;
+    if (other.kind !== KIND.HLS) continue;
+    if (other.audioOnly || other.audioRendition || isAudioRenditionUrl(other.url)) continue;
+    if (urlDir(other.url) !== dir) continue;
+    const on = fileNameOf(other.url).toLowerCase();
+    if (/^(master|index|manifest)\.m3u8$/.test(on)) return true;
+  }
+  return false;
+}
+
 function visibleItem(item) {
   if (!item || typeof item !== "object") return false;
   // A `blob:` MSE player is never a row: it has no address, so no Preview and
@@ -522,7 +654,19 @@ function visibleItem(item) {
   // rendition, an alternate video variant) is never its own row: the master is
   // the video, and listing its parts separately is the "one video shows up as
   // two" bug. `applyVariants` fills this set as it learns a master's children.
-  if (childPlaylistUrls.has(item.url)) return false;
+  if (childPlaylistUrls.has(item.url) || (item.normalized && childPlaylistUrls.has(item.normalized))) return false;
+  // A child playlist under a master already listed in the same stream group
+  // (e.g. /hls_split/video.m3u8 beside /hls_split/master.m3u8) is never its own
+  // row, even before LIST_VARIANTS finishes its async fetch.
+  if (kindOf(item) === "hls" && (hasMasterAncestorPlaylist(item) || hasMasterSiblingPlaylist(item))) return false;
+  // Demuxed audio rendition playlists (`/pl/mp4a/...`, `audio.m3u8`, ...) are
+  // halves of a video, not a video: hide them as their own rows whenever a
+  // non-audio HLS playlist from the same stream group is in the scan. If the
+  // audio playlist is genuinely the only stream on the page, keep it (labelled
+  // audio via kindOf) so a standalone audio stream is still downloadable.
+  if (item.audioRendition || isAudioRenditionUrl(item.url)) {
+    if (hasNonAudioPlaylistSibling(item)) return false;
+  }
   // An address we could not classify is shown only when it carries a DRM
   // verdict, where the row's whole job is to explain the refusal; an
   // extension-less or unrecognised URL is otherwise noise.
@@ -1219,6 +1363,7 @@ function applyVariants(row, res) {
     for (const v of Array.isArray(res.variants) ? res.variants : []) {
       if (v && v.uri && v.uri !== item.url) {
         childPlaylistUrls.add(v.uri);
+        try { childPlaylistUrls.add(new URL(v.uri, item.url).href); } catch { /* ignore */ }
         added = true;
       }
     }
@@ -1312,6 +1457,14 @@ function needsPreviewGate(item) {
   // Live, DRM, dead and audio-only rows either cannot be framed or are not
   // offered as video; withholding them would just hide them permanently.
   if (kind === "drm" || kind === "hidden" || kind === "audio" || kind === "dash") return false;
+  // An audio rendition playlist (e.g. X's `/pl/mp4a/128000/x.m3u8`) never
+  // produces a frame and is never a video row when the full playlist is in the
+  // scan; without suppression it showed up as a second "video" that downloaded
+  // audio-only ("no picture, only sound"). Only gate it when it really is a
+  // standalone audio source, so it stays listable in that case.
+  if (item && (item.audioRendition || isAudioRenditionUrl(item.url)) && !hasNonAudioPlaylistSibling(item)) {
+    return false;
+  }
   if (item.status === "gone") return false;
   return true;
 }
@@ -1319,7 +1472,15 @@ function needsPreviewGate(item) {
 /** May this item be drawn as a row right now? */
 function visibleReady(item) {
   if (!needsPreviewGate(item)) return true;
-  return revealedKeys.has(itemKey(item));
+  const key = itemKey(item);
+  if (revealedKeys.has(key)) return true;
+  // A freshly detected, reachable source is usable immediately. The thumbnail
+  // is an enhancement that fills in asynchronously; it must never hide a live
+  // source. Only a source with a taken preview (revealed) or a proven-dead one
+  // is governed by the shelf. This keeps resurrected/reachable sources in the
+  // main list even when their preview grab is still queued or slow.
+  if (item && item.status !== "gone" && !parkedKeys.has(key)) return true;
+  return false;
 }
 
 /**
@@ -1339,8 +1500,9 @@ function itemOnShelf(item) {
   if (!item) return false;
   if (item.status === "gone") return true;
   if (!needsPreviewGate(item)) return false;
-  if (revealedKeys.has(itemKey(item))) return false;
-  return parkedKeys.has(itemKey(item));
+  const key = itemKey(item);
+  if (revealedKeys.has(key)) return false;
+  return parkedKeys.has(key);
 }
 
 /** The stored preview state for an item key (never null). */
@@ -1518,8 +1680,14 @@ function pumpPrep() {
       // time the row is parked rather than withheld forever.
       armPreviewGate(item);
       void (async () => {
+        // Hard backstop per grab: whatever the localizer/decoder does, one
+        // stalled source must never occupy a prep slot forever (the queue had
+        // 5 items left waiting with every slot stuck, so later rows — like a
+        // split-audio master — never appeared). The grab is raced against a
+        // deadline slightly past THUMB_GRAB_MS and the slot is always released.
+        const hardStop = new Promise((resolve) => setTimeout(resolve, THUMB_GRAB_MS + 1500));
         try {
-          await grabThumb(item);
+          await Promise.race([grabThumb(item), hardStop]);
         } finally {
           prepActive -= 1;
           prepStates.set(key, "done");
@@ -1909,15 +2077,18 @@ function renderEmptyState(hasRows) {
  * because a backgrounded panel has its animation frames throttled.
  */
 function paintItemsSoon() {
-  if (itemsFrame) return;
+  if (itemsFrame || itemsFallback) return;
   itemsFrame = requestAnimationFrame(() => {
     itemsFrame = 0;
+    clearTimeout(itemsFallback);
+    itemsFallback = 0;
     renderItems();
   });
-  setTimeout(() => {
+  itemsFallback = setTimeout(() => {
     if (itemsFrame) {
       cancelAnimationFrame(itemsFrame);
       itemsFrame = 0;
+      itemsFallback = 0;
       renderItems();
     }
   }, PAINT_FALLBACK_MS);
@@ -3304,7 +3475,8 @@ async function openSaved(job) {
   try {
     await chrome.downloads.open(job.downloadId);
   } catch (e) {
-    showToast(STR.fileMissing);
+    if (INVALIDATED_RE.test((e && e.message) || String(e))) noteContextLost();
+    else showToast(STR.fileMissing);
   }
 }
 
@@ -3371,8 +3543,17 @@ function upsertJob(job) {
   if (!job || !job.id) return;
   const index = jobs.findIndex((entry) => entry.id === job.id);
   if (index >= 0) {
-    const merged = { ...jobs[index], ...job };
-    if (job.progress && jobs[index].progress) merged.progress = { ...jobs[index].progress, ...job.progress };
+    const prev = jobs[index];
+    // A stale update must never roll back a newer terminal/revision record.
+    if (
+      num(job.revision) > 0 &&
+      num(prev.revision) > 0 &&
+      num(job.revision) < num(prev.revision)
+    ) {
+      return;
+    }
+    const merged = { ...prev, ...job };
+    if (job.progress && prev.progress) merged.progress = { ...prev.progress, ...job.progress };
     jobs[index] = merged;
   } else {
     jobs.push(job);
@@ -3441,8 +3622,11 @@ function scheduleJobsRefresh() {
 
 async function refreshJobs() {
   jobsTimer = 0;
+  const seq = ++jobsReqSeq;
   const res = await send({ type: "GET_JOBS" });
+  if (seq !== jobsReqSeq) return;
   if (!res || !Array.isArray(res.jobs)) return;
+  jobsBootstrapped = true;
   setJobs(res.jobs);
   renderJobs();
   renderEngine();
@@ -3480,8 +3664,12 @@ let reportTimer = 0;
 /** A failed action speaks in the status bar and then hands the line back to the
  *  engine. No separate toast surface, no second styling system. */
 function showToast(text) {
-  const message = str(text).trim();
+  let message = str(text).trim();
   if (!message) return;
+  if (INVALIDATED_RE.test(message)) {
+    noteContextLost();
+    message = CONTEXT_LOST_MSG;
+  }
   setText(el.engineStatus, message);
   reportUntil = Date.now() + 4200;
   clearTimeout(reportTimer);
@@ -3495,9 +3683,36 @@ function showToast(text) {
 // Settings
 // ---------------------------------------------------------------------------
 
+function parseExceptionLines(value) {
+  const out = [];
+  for (const line of String(value || "").split(/[\n,]+/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      const path = u.pathname.replace(/\/+$/, "") || "/";
+      const key = `${u.origin}${path}`;
+      if (!out.includes(key)) out.push(key);
+    } catch {
+      /* ignore invalid line */
+    }
+  }
+  return out.slice(0, 100);
+}
+
+function renderLocalExceptions() {
+  if (!el.localExceptions) return;
+  const list = (settings.localExceptions || []).map((u) => `${u} (فقط محلی / محتاطانه)`);
+  el.localExceptions.value = (settings.localExceptions || []).join("\n");
+}
+
 function applySettings(next) {
   if (!next || typeof next !== "object") return;
   settings = { ...settings, ...next };
+  if (el.localExceptions && document.activeElement !== el.localExceptions) {
+    renderLocalExceptions();
+  }
 
   if (el.subfolder && document.activeElement !== el.subfolder) {
     const value = str(settings.subfolder) || "Magpie";
@@ -3526,6 +3741,9 @@ async function saveSettings() {
     subfolder: (el.subfolder && el.subfolder.value.trim()) || "Magpie",
     concurrency: clamp(Math.round(num(el.concurrency && Number(el.concurrency.value)) || 4), 1, 8),
     liveMaxSec: clamp(Math.round(num(el.liveCap && Number(el.liveCap.value))), 0, 600),
+    localExceptions: el.localExceptions
+      ? parseExceptionLines(el.localExceptions.value)
+      : Array.isArray(settings.localExceptions) ? settings.localExceptions : [],
   };
   settings = next;
   const reply = await send({ type: "SET_SETTINGS", settings: next });
@@ -3553,12 +3771,26 @@ function normalizeItems(reply) {
 }
 
 async function loadScan() {
-  if (tabId < 0) {
+  const requestTab = tabId;
+  if (requestTab < 0) {
     scanItems = [];
     scanPending = 0;
+    scanPreparing = 0;
     return;
   }
-  const reply = await send({ type: "GET_SCAN", tabId });
+  const seq = ++scanReqSeq;
+  const reply = await send({ type: "GET_SCAN", tabId: requestTab });
+  // A response for a tab the panel no longer follows is always stale.
+  if (requestTab !== tabId) return;
+  // When a newer loadScan request is in flight, ignore this older one unless
+  // the current list is empty and this reply actually carries useful rows.
+  const hasRows = !!(reply && Array.isArray(reply.items) && reply.items.length > 0);
+  if (seq !== scanReqSeq && scanItems.length > 0) return;
+  if (!reply || !Array.isArray(reply.items)) return; // invalid reply must preserve the last good list
+  const version = `${reply.updatedAt || 0}:${reply.items.length}:${reply.items.map((i) => `${i.id || ""}@${i.url || ""}:${i.status || ""}`).join("|")}`;
+  if (lastScanTab === requestTab && lastScanVersion === version && !hasRows) return;
+  lastScanTab = requestTab;
+  lastScanVersion = version;
   scanItems = normalizeItems(reply);
 }
 
@@ -3581,8 +3813,12 @@ function setJobs(list) {
 }
 
 async function loadJobs() {
+  const seq = ++jobsReqSeq;
   const reply = await send({ type: "GET_JOBS" });
-  setJobs(reply && reply.jobs);
+  if (seq !== jobsReqSeq) return;
+  if (!reply || !Array.isArray(reply.jobs)) return;
+  jobsBootstrapped = true;
+  setJobs(reply.jobs);
 }
 
 async function loadSettings() {
@@ -3649,6 +3885,9 @@ function resetForTab() {
   scanItems = [];
   scanPending = 0;
   scanPreparing = 0;
+  lastScanVersion = "";
+  lastScanTab = -1;
+  scanReqSeq += 1;
   setScanBusy(true);
   dropSkeletons();
   paintSkeletons();
@@ -3678,47 +3917,52 @@ async function followActiveTab() {
 
 /** The side panel is window-global, so it has to hear about tab changes itself. */
 function watchTabs() {
-  chrome.tabs.onActivated.addListener((info) => {
-    if (tabPinned || !info) return;
-    if (windowId >= 0 && typeof info.windowId === "number" && info.windowId !== windowId) return;
-    if (info.tabId === tabId) return;
-    void followActiveTab();
-  });
+  if (!contextAlive()) return;
+  try {
+    chrome.tabs.onActivated.addListener((info) => {
+      if (tabPinned || !info) return;
+      if (windowId >= 0 && typeof info.windowId === "number" && info.windowId !== windowId) return;
+      if (info.tabId === tabId) return;
+      void followActiveTab();
+    });
 
-  chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
-    // Same tab, new page: the id survives the navigation but the page it points
-    // at does not, so the title and the finds have to be read again.
-    if (id !== tabId || !changeInfo) return;
-    if (changeInfo.title || changeInfo.status === "complete") {
-      tabTitle = str(tab && tab.title) || tabTitle;
-      if (changeInfo.status === "complete") {
-        peekStop();
-        closePreview();
-        void loadScanOrRescan()
-          .then(() => {
-            renderSummary();
-            renderItems();
-            setScanBusy(false);
-          })
-          .catch(() => {});
-      } else {
-        renderSummary();
+    chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
+      // Same tab, new page: the id survives the navigation but the page it points
+      // at does not, so the title and the finds have to be read again.
+      if (id !== tabId || !changeInfo) return;
+      if (changeInfo.title || changeInfo.status === "complete") {
+        tabTitle = str(tab && tab.title) || tabTitle;
+        if (changeInfo.status === "complete") {
+          peekStop();
+          closePreview();
+          void loadScanOrRescan()
+            .then(() => {
+              renderSummary();
+              renderItems();
+              setScanBusy(false);
+            })
+            .catch(() => {});
+        } else {
+          renderSummary();
+        }
       }
-    }
-  });
+    });
 
-  chrome.tabs.onRemoved.addListener((id) => {
-    if (id !== tabId) return;
-    if (tabPinned) {
+    chrome.tabs.onRemoved.addListener((id) => {
+      if (id !== tabId) return;
+      if (tabPinned) {
+        tabId = -1;
+        tabTitle = "";
+        resetForTab();
+        setScanBusy(false);
+        return;
+      }
       tabId = -1;
-      tabTitle = "";
-      resetForTab();
-      setScanBusy(false);
-      return;
-    }
-    tabId = -1;
-    void followActiveTab();
-  });
+      void followActiveTab();
+    });
+  } catch (e) {
+    if (INVALIDATED_RE.test((e && e.message) || String(e))) noteContextLost();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3772,6 +4016,7 @@ function bind() {
       scheduleSettingsSave();
     });
   el.liveCap && el.liveCap.addEventListener("input", scheduleSettingsSave);
+  el.localExceptions && el.localExceptions.addEventListener("input", scheduleSettingsSave);
 
   el.clearHistory && el.clearHistory.addEventListener("click", clearHistory);
   el.historyToggle && el.historyToggle.addEventListener("click", toggleHistory);
@@ -3796,9 +4041,13 @@ function bind() {
     releasePreviewUrls();
   });
 
-  chrome.runtime.onMessage.addListener(onRuntimeMessage);
-  if (chrome.storage && chrome.storage.onChanged) {
-    chrome.storage.onChanged.addListener(onStorageChanged);
+  try {
+    chrome.runtime.onMessage.addListener(onRuntimeMessage);
+    if (chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener(onStorageChanged);
+    }
+  } catch (e) {
+    if (INVALIDATED_RE.test((e && e.message) || String(e))) noteContextLost();
   }
 }
 
@@ -3814,6 +4063,15 @@ function toggleSettings(force) {
     toggle.classList.toggle("is-on", open);
   }
   if (open && el.subfolder) el.subfolder.focus({ preventScroll: true });
+  if (open && contextAlive()) {
+    send({ type: "NETWORK_STATUS" })
+      .then((r) => {
+        if (!el.networkStatus || !r) return;
+        const vpn = r.vpn === "unknown" || !r.vpn ? "نامشخص" : String(r.vpn);
+        el.networkStatus.textContent = `وضعیت VPN/پراکسی: ${vpn} — Magpie پورت‌های محلی را اسکن نمی‌کند و تنظیمات پراکسی سیستم یا مرورگر را نمی‌خواند.`;
+      })
+      .catch(() => {});
+  }
 }
 
 function onKeydown(event) {
@@ -3861,10 +4119,12 @@ async function clearHistory() {
 function toggleHistory() {
   historyOpen = !historyOpen;
   renderJobs();
+  if (!contextAlive()) return;
   try {
-    chrome.storage.local.set({ uiHistory: historyOpen });
+    const p = chrome.storage.local.set({ uiHistory: historyOpen });
+    if (p && p.catch) p.catch(() => {});
   } catch (e) {
-    /* a preference that cannot be saved is not worth an error message */
+    if (INVALIDATED_RE.test((e && e.message) || String(e))) noteContextLost();
   }
 }
 
@@ -3873,10 +4133,12 @@ function toggleHistory() {
 function toggleUnavailableShelf() {
   asideOpen = !asideOpen;
   renderItems();
+  if (!contextAlive()) return;
   try {
-    chrome.storage.local.set({ uiAside: asideOpen });
+    const p = chrome.storage.local.set({ uiAside: asideOpen });
+    if (p && p.catch) p.catch(() => {});
   } catch (e) {
-    /* a preference that cannot be saved is not worth an error message */
+    if (INVALIDATED_RE.test((e && e.message) || String(e))) noteContextLost();
   }
 }
 
@@ -3886,6 +4148,11 @@ function onRuntimeMessage(msg) {
     case "SCAN_UPDATED": {
       if (msg.tabId != null && msg.tabId !== tabId) return false;
       if (Array.isArray(msg.items)) {
+        // An empty broadcast must not erase rows the panel already holds from a
+        // fresh detection; a real navigation clears through storage/session.
+        if (msg.items.length === 0 && scanItems.length > 0) return false;
+        lastScanVersion = `${msg.updatedAt || 0}:${msg.items.length}:${msg.items.map((i) => `${i.id || ""}@${i.url || ""}:${i.status || ""}`).join("|")}`;
+        lastScanTab = tabId;
         scanItems = msg.items.filter(visibleItem);
         scanPending = msg.items.filter((i) => i && i.placeholder).length;
         scanPreparing = msg.items.filter((i) => i && visibleItem(i) && !visibleReady(i)).length;
@@ -3971,8 +4238,11 @@ function onStorageChanged(changes, area) {
   if (area !== "local") return;
   if (changes.jobs && changes.jobs.newValue) {
     const value = changes.jobs.newValue;
-    setJobs(Array.isArray(value) ? value : Object.values(value));
-    paintJobsSoon();
+    if (Array.isArray(value) || (value && typeof value === "object")) {
+      jobsBootstrapped = true;
+      setJobs(Array.isArray(value) ? value : Object.values(value));
+      paintJobsSoon();
+    }
   }
   if (changes.settings && changes.settings.newValue) applySettings(changes.settings.newValue);
 }
@@ -3982,6 +4252,10 @@ function onStorageChanged(changes, area) {
 // ---------------------------------------------------------------------------
 
 async function boot() {
+  if (!contextAlive()) {
+    noteContextLost();
+    return;
+  }
   bind();
   bindListEvents();
   watchTabs();
@@ -3994,6 +4268,17 @@ async function boot() {
   }
 
   await Promise.all([loadSettings(), loadScanOrRescan(), loadJobs(), loadUiPrefs()]);
+  // Late-arriving detections (tab opened before the content script finished
+  // booting, or a restored tab after a browser restart) must reach a panel
+  // whose initial read happened during document load. A bounded follow-up scan
+  // closes that race without polling forever.
+  if (tabId >= 0 && scanItems.length === 0) {
+    setTimeout(() => {
+      if (tabId >= 0 && scanItems.length === 0 && !scanBusy) {
+        void rescan().catch(() => {});
+      }
+    }, 900);
+  }
   dropSkeletons();
   renderSummary();
   renderEngine();
@@ -4022,6 +4307,14 @@ window.__vgPanel = {
   },
   get settings() {
     return settings;
+  },
+  get diagnostics() {
+    return {
+      scanReqSeq,
+      jobsReqSeq,
+      jobsBootstrapped,
+      scanVersion: lastScanVersion,
+    };
   },
   openPreview: (url) => {
     const row = [...itemRows.values()].find((entry) => entry.item && entry.item.url === url);

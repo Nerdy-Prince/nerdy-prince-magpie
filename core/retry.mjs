@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
-// Retry policy: 20s per-request timeout, 4 retries, exponential backoff with
-// jitter, Retry-After honoured on 429/503.
+// Retry policy: bounded per-request timeout, exponential backoff with jitter,
+// Retry-After honoured on 429/503, and a hard end-to-end retry deadline.
 //
 // Split out from the fetch layer so the timing rules are unit-testable with a
 // fake clock instead of by waiting real seconds.
@@ -11,6 +11,10 @@ export const RETRY_DEFAULTS = Object.freeze({
   maxRetries: 4, // = up to 4 retries AFTER the first attempt
   baseDelayMs: 500,
   maxDelayMs: 20_000,
+  // A server may ask us to wait for minutes. We never silently clamp its
+  // requested delay into a hot retry loop: if the wait exceeds the remaining
+  // budget we fail with a clear retryable error instead.
+  maxWaitMs: 120_000,
 });
 
 /**
@@ -34,11 +38,11 @@ export function parseRetryAfter(value, now = Date.now()) {
   const s = String(value).trim();
   if (/^\d+$/.test(s)) {
     const secs = parseInt(s, 10);
-    return Math.min(secs * 1000, RETRY_DEFAULTS.maxDelayMs);
+    return Math.max(0, secs * 1000);
   }
   const when = Date.parse(s);
   if (Number.isNaN(when)) return null;
-  return Math.max(0, Math.min(when - now, RETRY_DEFAULTS.maxDelayMs));
+  return Math.max(0, when - now);
 }
 
 /**
@@ -60,6 +64,28 @@ export function classifyResponse(status, headers = {}, opts = {}) {
   return { retry: false, afterMs: null };
 }
 
+/** Sleep that wakes immediately when `signal` aborts. */
+export function sleepAbortable(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(toAbort());
+      return;
+    }
+    let timer = 0;
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(toAbort());
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, Math.floor(ms)));
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Run `fn(attempt)` with the retry policy.
  *
@@ -71,15 +97,16 @@ export function classifyResponse(status, headers = {}, opts = {}) {
  */
 export async function withRetry(fn, opts = {}) {
   const cfg = { ...RETRY_DEFAULTS, ...opts };
-  const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const sleep = opts.sleep || ((ms) => sleepAbortable(ms, opts.signal));
   const random = opts.random || Math.random;
   const onRetry = opts.onRetry || (() => {});
   const shouldRetry =
     opts.shouldRetry || ((err) => err && (err.retryable === true || err.code === "TIMEOUT" || err.code === "NETWORK"));
+  const deadline = Number.isFinite(opts.deadlineMs) ? Date.now() + Math.max(0, opts.deadlineMs) : null;
 
   let lastErr;
   for (let attempt = 1; attempt <= cfg.maxRetries + 1; attempt++) {
-    if (opts.signal && opts.signal.aborted) throw new Error("aborted");
+    if (opts.signal && opts.signal.aborted) throw toAbort();
     try {
       return await fn(attempt);
     } catch (err) {
@@ -91,8 +118,26 @@ export async function withRetry(fn, opts = {}) {
         err && typeof err.retryAfterMs === "number" && err.retryAfterMs >= 0
           ? err.retryAfterMs
           : backoffDelay(attempt, cfg, random);
-      // A Retry-After of 0 is legal; do not turn it into a no-op busy loop.
+      // A zero Retry-After is legal; avoid a busy loop when the delay was only
+      // jitter producing zero.
       if (delay === 0 && err && err.retryAfterMs == null) delay = 1;
+      // Retry-After larger than our max wait is a server pause, not a crash:
+      // keep the error and let the caller refuse/retry later instead of
+      // hammering the server early. The hard deadline is separate and lower.
+      if (delay > cfg.maxWaitMs) {
+        const e = new Error(`server asked to retry after ${delay}ms (limit ${cfg.maxWaitMs}ms)`);
+        e.code = "TIMEOUT";
+        e.retryAfterMs = delay;
+        e.retryable = true;
+        throw e;
+      }
+      if (deadline != null && Date.now() + delay > deadline) {
+        const e = new Error(`retry budget exhausted (next wait ${delay}ms)`);
+        e.code = "TIMEOUT";
+        e.retryable = true;
+        e.cause = err;
+        throw e;
+      }
       onRetry(attempt, delay, err);
       await sleep(delay);
     }
@@ -141,13 +186,11 @@ function mapAbort(err, ac, outer, timeoutMs) {
 }
 
 /**
- * Yield a response body as chunks, with a per-read idle ceiling.
- *
- * The header timeout cannot catch a body that stalls mid-stream, so each read
- * races a timer. The timer is cleared as soon as the read settles and is never
+ * Yield a response body as chunks, with a per-read idle ceiling and optional
+ * external abort. The timer is cleared as soon as the read settles and is never
  * left pending, so it cannot keep a process alive after the tests finish.
  */
-export async function* timedChunks(res, timeoutMs = RETRY_DEFAULTS.timeoutMs) {
+export async function* timedChunks(res, timeoutMs = RETRY_DEFAULTS.timeoutMs, signal = null) {
   const body = res.body;
   if (!body) return;
   const reader = typeof body.getReader === "function" ? body.getReader() : null;
@@ -157,19 +200,34 @@ export async function* timedChunks(res, timeoutMs = RETRY_DEFAULTS.timeoutMs) {
       ? body[Symbol.asyncIterator]()
       : null;
   if (!reader && !iter) return;
+  let aborted = false;
+  const onAbort = () => {
+    aborted = true;
+    try {
+      if (reader) reader.cancel().catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  };
+  if (signal) {
+    if (signal.aborted) throw toAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     for (;;) {
+      if (aborted || (signal && signal.aborted)) throw toAbort();
       const step = await withIdleTimeout(reader ? reader.read() : iter.next(), timeoutMs, () => {
         try {
           reader && reader.cancel();
         } catch {
           /* ignore */
         }
-      });
+      }, signal);
       if (step.done) return;
       yield step.value;
     }
   } finally {
+    if (signal) signal.removeEventListener("abort", onAbort);
     try {
       if (reader) reader.releaseLock?.();
       else iter?.return?.();
@@ -179,8 +237,27 @@ export async function* timedChunks(res, timeoutMs = RETRY_DEFAULTS.timeoutMs) {
   }
 }
 
-function withIdleTimeout(promise, ms, onTimeout) {
+function withIdleTimeout(promise, ms, onTimeout, signal = null) {
   return new Promise((resolve, reject) => {
+    let done = false;
+    const cleanup = () => {
+      clearTimeout(t);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const finishReject = (e) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(e);
+    };
+    const onAbort = () => {
+      try {
+        onTimeout && onTimeout();
+      } catch {
+        /* ignore */
+      }
+      finishReject(toAbort());
+    };
     const t = setTimeout(() => {
       try {
         onTimeout && onTimeout();
@@ -191,28 +268,34 @@ function withIdleTimeout(promise, ms, onTimeout) {
       e.name = "TimeoutError";
       e.code = "TIMEOUT";
       e.retryable = true;
-      reject(e);
+      finishReject(e);
     }, ms);
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     promise.then(
       (v) => {
-        clearTimeout(t);
+        if (done) return;
+        done = true;
+        cleanup();
         resolve(v);
       },
-      (err) => {
-        clearTimeout(t);
-        reject(err);
-      }
+      (err) => finishReject(err)
     );
   });
 }
 
 /** Read a whole response body, with the idle guard and a hard size ceiling. */
-export async function readBody(res, limit = 64 * 1024 * 1024) {
+export async function readBody(res, limit = 64 * 1024 * 1024, signal = null) {
   try {
     if (res.body && typeof res.body.getReader === "function") {
       const parts = [];
       let total = 0;
-      for await (const chunk of timedChunks(res)) {
+      for await (const chunk of timedChunks(res, RETRY_DEFAULTS.timeoutMs, signal)) {
         total += chunk.length;
         if (total > limit) {
           const e = new Error(`response larger than ${limit} bytes`);
@@ -242,10 +325,10 @@ export async function readBody(res, limit = 64 * 1024 * 1024) {
 }
 
 /** Read a whole response body as text, with the same idle guard. */
-export async function readText(res, limit = 8 * 1024 * 1024) {
+export async function readText(res, limit = 8 * 1024 * 1024, signal = null) {
   try {
     if (res.body && typeof res.body.getReader === "function") {
-      const bytes = await readBody(res, limit);
+      const bytes = await readBody(res, limit, signal);
       return new TextDecoder().decode(bytes);
     }
     const text = await res.text();

@@ -83,6 +83,7 @@ export function transition(job, to, patch = {}) {
     ...job,
     ...patch,
     state: to,
+    revision: (Number(job.revision) || 0) + 1,
     updatedAt: now,
     history: history.length > HISTORY_LIMIT ? history.slice(-HISTORY_LIMIT) : history,
   };
@@ -107,6 +108,8 @@ export const ERROR = Object.freeze({
   RANGE_MISMATCH: "RANGE_MISMATCH",
   NETWORK: "NETWORK",
   CANCELLED: "CANCELLED",
+  CAPTURE_FAILED: "CAPTURE_FAILED",
+  UNSUPPORTED_LOCAL: "UNSUPPORTED_LOCAL",
 });
 
 /** HTTP status -> error code. Unknown statuses fall back to a generic HTTP code. */
@@ -205,6 +208,7 @@ export function createJob(init) {
     segments: init.segments || {}, // index -> {bytes,done}
     output: null, // {format, size, path?}
     attempts: 0,
+    revision: 0,
     createdAt: now,
     updatedAt: now,
     history: [{ state: STATE.QUEUED, at: now }],

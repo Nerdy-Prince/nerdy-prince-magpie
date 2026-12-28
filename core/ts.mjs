@@ -624,6 +624,20 @@ export function convertTsToMp4(input) {
     throw new Error("no H.264/AAC tracks found in TS stream");
   }
 
+  // A transport stream that carries a video PID must never be converted into
+  // an audio-only MP4. An H.264 stream whose SPS/PPS/frames were not usable
+  // (or a codec we cannot copy, e.g. HEVC) used to fall through with only the
+  // AAC track, and the user got a playable `.mp4` with sound and no picture.
+  // Keeping the original `.ts` is honest; silently dropping the video is not.
+  if (!hasVideo) {
+    if (otherVideoType != null) {
+      throw new Error(`unsupported TS video codec (stream type 0x${otherVideoType.toString(16)})`);
+    }
+    if (videoPid >= 0) {
+      throw new Error("TS video track could not be extracted (no usable H.264 samples)");
+    }
+  }
+
   return { bytes: muxTracks(tracks), hasVideo, hasAudio };
 }
 

@@ -16,7 +16,10 @@
 
 import { createJob, transition, canTransition, STATE, ERROR, isExpiredUrlError } from "./core/job.mjs";
 import { classify, KIND, MEDIA_EXT_PATTERN, HLS_EXTENSIONS, DASH_EXTENSIONS, DIRECT_EXTENSIONS, extOf, isAudioOnlyExt } from "./core/classify.mjs";
+import { isFragmentFilename } from "./core/sniff.mjs";
+import { isAudioRenditionUrl } from "./core/hls.mjs";
 import { sanitizeSubfolder } from "./core/name.mjs";
+import { evaluateMediaEndpoint, networkStatus, sanitizeExceptions } from "./core/network-policy.mjs";
 
 const OFFSCREEN_PATH = "offscreen/offscreen.html";
 const SCAN_PREFIX = "scan:";
@@ -66,6 +69,7 @@ const DEFAULTS = {
   liveMaxSec: 0,
   liveMaxBytes: 0,
   pollIntervalMs: 0,
+  localExceptions: [],
 };
 
 const RUNNING_STATES = [STATE.QUEUED, STATE.RESOLVING, STATE.DOWNLOADING, STATE.VERIFYING, STATE.FINALIZING];
@@ -87,7 +91,9 @@ const KEEP_FINISHED_FILES = 6;
 
 async function getSettings() {
   const { [SETTINGS_KEY]: saved } = await chrome.storage.local.get(SETTINGS_KEY);
-  return { ...DEFAULTS, ...(saved || {}) };
+  const merged = { ...DEFAULTS, ...(saved || {}) };
+  merged.localExceptions = sanitizeExceptions(merged.localExceptions);
+  return merged;
 }
 
 async function listJobs() {
@@ -310,10 +316,7 @@ async function updateBadge(tabId, items) {
  * query string produced a fresh row for the same video on each request. The
  * fragments are dropped from the *key* only; the item keeps its full URL.
  */
-const VOLATILE_PARAMS = /^(token|t|sig|signature|sign|expires?|exp|hdntl|hdnts|hash|h|key|auth|authorization|policy|st|se|sp|sv|sr|skoid|x-amz-[a-z-]+|x-goog-[a-z-]+|__token__|md5|ts|_|cb|cachebust|rand|nonce)$/i;
-
-/** Query parameters that select WHICH media item — never dropped as signatures. */
-const SELECTOR_PARAMS = /^(id|v|video|videoid|video_id|mediaid|media_id|clip|clipid|file|filename|name|path|item|itemid|item_id)$/i;
+const VOLATILE_PARAMS = /^(token|t|sig|signature|sign|expires?|exp|hdntl|hdnts|hash|auth|authorization|policy|skoid|key-pair-id|x-amz-[a-z-]+|x-goog-[a-z-]+|x-oss-[a-z-]+|__token__|md5|ts|_|cb|cachebust|rand|nonce)$/i;
 
 /**
  * The first long numeric id inside a URL — the page's own handle for its media.
@@ -332,17 +335,16 @@ function idTokenOf(url) {
   const m = String(url || "").match(/\d{8,}/);
   return m ? m[0] : "";
 }
-/** Long opaque values (base64/hex blobs) are signatures, not selectors. */
-function looksOpaque(value) {
-  return typeof value === "string" && value.length >= 28 && /^[A-Za-z0-9_\-.:=+/]+$/.test(value);
-}
-
 /**
  * The dedupe key for a URL.
  *
- * The fragment is irrelevant. Volatile signature parameters are dropped so a
- * rotating signed URL stays one row; everything else in the query is kept,
- * because it can genuinely select a different video (`?id=1` vs `?id=2`).
+ * The fragment is irrelevant. Only parameters whose *name* is a known signing
+ * parameter are dropped, so a rotating signed URL stays one row; every other
+ * query parameter is kept — even when its value looks like an opaque hash —
+ * because an unknown parameter can genuinely select a different video
+ * (`?media=<hashA>` vs `?media=<hashB>`). Dropping opaque values by their
+ * shape merged two different videos into one row, so clicking one of them
+ * downloaded the other one.
  */
 function normalizeUrl(url) {
   let u;
@@ -355,7 +357,6 @@ function normalizeUrl(url) {
   const keep = [];
   for (const [name, value] of u.searchParams) {
     if (VOLATILE_PARAMS.test(name)) continue;
-    if (looksOpaque(value) && !SELECTOR_PARAMS.test(name)) continue;
     keep.push([name, value]);
   }
   keep.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
@@ -384,6 +385,16 @@ async function addDetected(tabId, incoming) {
 
 async function addDetectedLocked(tabId, incoming) {
   const scan = await readScan(tabId);
+  if (incoming && incoming.url && !incoming.isBlob) {
+    const settings = await getSettings();
+    const verdict = evaluateMediaEndpoint(incoming.url, {
+      contentType: incoming.contentType || "",
+      hasMediaExtension: TRACKED_EXT.test(incoming.url),
+      evidence: incoming.source === "network" ? "network-media" : incoming.source === "dom" ? "dom-media" : incoming.source || "unknown",
+      exceptions: settings.localExceptions || [],
+    });
+    if (!verdict.allowed) return null;
+  }
 
   // A segment is never a video row when its playlist is present (or was just
   // requested). webRequest already applies this rule before calling us; the
@@ -393,6 +404,12 @@ async function addDetectedLocked(tabId, incoming) {
   // entry path is covered.
   if (incoming.url && (SEGMENT_EXT.test(incoming.url) || SOFT_SEGMENT_EXT.test(incoming.url))) {
     if (scanHasPlaylistSibling(tabId, scan, incoming.url)) return null;
+  }
+  // A `.mp4`/`.webm` whose filename marks it as an init/segment/fragment
+  // (`init.mp4`, `seg-001.mp4`, `chunk-00001.mp4`) is not a video either when
+  // a playlist lives beside it (or was just requested).
+  if (incoming.url && isFragmentFilename(incoming.url) && scanHasPlaylistSibling(tabId, scan, incoming.url)) {
+    return null;
   }
 
   // blob: URLs are NEVER offered for download. We record only that a player
@@ -482,6 +499,10 @@ async function addDetectedLocked(tabId, incoming) {
       existing.drm = incoming.drm;
       touched = true;
     }
+    if (!existing.audioRendition && isAudioRenditionUrl(incoming.url)) {
+      existing.audioRendition = true;
+      touched = true;
+    }
     if (incoming.duration && !existing.duration) {
       existing.duration = incoming.duration;
       touched = true;
@@ -555,7 +576,9 @@ async function addDetectedLocked(tabId, incoming) {
     posterId: idTokenOf(incoming.poster) || idTokenOf(incoming.url),
     contentType: incoming.contentType || "",
     sources: [incoming.source || "dom"],
+    audioRendition: isAudioRenditionUrl(incoming.url),
     discoveredAt: Date.now(),
+    lastPlayedAt: activeProbes.some((pr) => pr.tabId === tabId) ? Date.now() : 0,
   };
   // The real URL for a page whose player was flagged as a blob source: that
   // placeholder has served its purpose, so it is retired rather than lingering.
@@ -750,6 +773,7 @@ chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
     if (!TRACKED_EXT.test(details.url) && details.type !== "media") return;
+    noteProbeTraffic(details.tabId, details.url);
     notePlaylistSighting(details.tabId, details.url);
     inFlight.set(details.requestId, {
       url: details.url,
@@ -789,6 +813,11 @@ chrome.webRequest.onResponseStarted.addListener(
       // `.ts`/`.m4s`/`.m4v`/`.m4a`/`.aac` are usually segments, but with no
       // playlist sibling they are a whole standalone file and must become a row.
       downloadable = !(await playlistSiblingExists(details.tabId, details.url));
+    } else if (isFragmentFilename(details.url)) {
+      // An init/segment/chunk `.mp4` (e.g. `init.mp4` from EXT-X-MAP) is only
+      // suppressed when a playlist exists beside it; standalone `clip.mp4` is
+      // unaffected.
+      downloadable = !(await playlistSiblingExists(details.tabId, details.url));
     } else {
       downloadable = isDownloadableCandidate(details.url) || cls.kind === "hls" || cls.kind === "dash";
     }
@@ -796,6 +825,15 @@ chrome.webRequest.onResponseStarted.addListener(
       noteStreamAlive(details.tabId, details.url);
       return;
     }
+
+    const settings = await getSettings();
+    const policy = evaluateMediaEndpoint(details.url, {
+      contentType,
+      hasMediaExtension: TRACKED_EXT.test(details.url),
+      evidence: "network-media",
+      exceptions: settings.localExceptions || [],
+    });
+    if (!policy.allowed) return;
 
     // A response that failed is not a usable source, so it must never *create* a
     // row: a 403/404 answers "this address is dead", not "here is a video". It
@@ -806,6 +844,10 @@ chrome.webRequest.onResponseStarted.addListener(
     if (status >= 400) {
       markUnavailable(details.tabId, details.url, `HTTP ${status}`).catch(() => {});
       return;
+    }
+
+    if (activeProbes.some((p) => p.tabId === details.tabId)) {
+      noteProbeStreamRow(details.tabId, details.url).catch(() => {});
     }
 
     addDetected(details.tabId, {
@@ -839,7 +881,16 @@ chrome.webRequest.onErrorOccurred.addListener(
       return;
     }
     if (!TRACKED_EXT.test(details.url) && details.type !== "media") return;
-    markUnavailable(details.tabId, details.url, details.error || "network error").catch(() => {});
+    (async () => {
+      const settings = await getSettings();
+      const policy = evaluateMediaEndpoint(details.url, {
+        hasMediaExtension: TRACKED_EXT.test(details.url),
+        evidence: "network-media",
+        exceptions: settings.localExceptions || [],
+      });
+      if (!policy.allowed) return;
+      await markUnavailable(details.tabId, details.url, details.error || "network error");
+    })().catch(() => {});
   },
   { urls: ["<all_urls>"], types: OBSERVED_TYPES }
 );
@@ -861,7 +912,16 @@ chrome.webRequest.onCompleted.addListener(
       return;
     }
     if (!TRACKED_EXT.test(details.url) && details.type !== "media") return;
-    markUnavailable(details.tabId, details.url, `HTTP ${status}`).catch(() => {});
+    (async () => {
+      const settings = await getSettings();
+      const policy = evaluateMediaEndpoint(details.url, {
+        hasMediaExtension: TRACKED_EXT.test(details.url),
+        evidence: "network-media",
+        exceptions: settings.localExceptions || [],
+      });
+      if (!policy.allowed) return;
+      await markUnavailable(details.tabId, details.url, `HTTP ${status}`);
+    })().catch(() => {});
   },
   { urls: ["<all_urls>"], types: OBSERVED_TYPES },
   ["responseHeaders"]
@@ -1112,6 +1172,39 @@ function liveRefusal(item) {
 
 async function startJob({ tabId, item, variant, mode }) {
   const settings = await getSettings();
+  if (item && item.url) {
+    const verdict = evaluateMediaEndpoint(item.url, {
+      contentType: item.contentType || item.mime || "",
+      hasMediaExtension: TRACKED_EXT.test(item.url),
+      evidence: item.source === "overlay" ? "overlay" : "dom-media",
+      exceptions: settings.localExceptions || [],
+    });
+    if (!verdict.allowed) {
+      return { ok: false, error: "این نشانی محلی/media معتبر نیست یا سرویس VPN/پراکسی است" };
+    }
+  }
+
+  // A panel click on a row that is really an audio rendition (or an element
+  // that exposed one before the scan retired it) must never start an audio-only
+  // job when the full video playlist is in the same tab: switch to its parent.
+  if (item && item.url && (item.audioRendition || isAudioRenditionUrl(item.url)) && tabId != null && tabId >= 0) {
+    try {
+      const scan = await readScan(tabId);
+      const parent = findVideoParentItem(scan.items || [], item.url);
+      if (parent) item = parent;
+    } catch {
+      /* fall through with the original item */
+    }
+  }
+
+  // Never start a partial/fragment or local control-plane source as a job.
+  if (item && item.url) {
+    const all = markFragmentRows((await readScan(tabId).catch(() => ({ items: [] }))).items || []);
+    const known = all.find((i) => normalizeUrl(i.url) === normalizeUrl(item.url));
+    if (known && known.fragment && known.status !== "ready") {
+      return { ok: false, error: "این نشانی یک قطعهٔ ویدیو است، نه فایل کامل" };
+    }
+  }
 
   const live = mode === "live";
   if (live) {
@@ -1158,34 +1251,625 @@ async function startJob({ tabId, item, variant, mode }) {
   return (await listJobs())[job.id];
 }
 
+/** Exact-URL match of a detected source, tried in the caller's preference order. */
+function pickNonBlobTarget(items, candidateUrls) {
+  const wanted = (Array.isArray(candidateUrls) ? candidateUrls : [])
+    .map((u) => str(u).trim())
+    .filter(Boolean);
+  for (const url of wanted) {
+    const norm = normalizeUrl(url);
+    const hit = items.find((i) => i && !i.placeholder && (i.url === url || (norm && i.normalized === norm)));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Stable per-element download targets for blob: players.
+ *
+ * A `blob:` src is a page-local handle that identifies nothing outside the
+ * element, so the overlay sends a stable `blobKey` (media id from the poster
+ * or data-* attributes, or a per-element id it stamps, plus the blob URL
+ * itself). Resolved mappings are remembered both in memory and in session
+ * storage, so an MV3 service-worker eviction cannot turn the next click on
+ * the same element back into a guess.
+ */
+const TARGETS_KEY = "overlayTargets";
+const targetBlobUrls = new Map(); // `${tabId}:${frameId}:${handle}` -> { url, at }
+const activeProbes = []; // { tabId, dirs: Set<string> } — play probes in flight
+let targetBlobsHydrated = null;
+
+async function hydrateTargetBlobs() {
+  if (!targetBlobsHydrated) {
+    targetBlobsHydrated = chrome.storage.session
+      .get(TARGETS_KEY)
+      .then(({ [TARGETS_KEY]: saved }) => {
+        if (!saved || typeof saved !== "object") return;
+        for (const [k, v] of Object.entries(saved)) {
+          if (v && v.url && !targetBlobUrls.has(k)) targetBlobUrls.set(k, v);
+        }
+      })
+      .catch(() => {});
+  }
+  return targetBlobsHydrated;
+}
+
+const targetKey = (tabId, frameId, handle) => `${tabId}:${frameId}:${handle}`;
+
+function bindTargetBlob(tabId, frameId, handle, url) {
+  if (!handle || !url) return;
+  const k = targetKey(tabId, frameId, handle);
+  targetBlobUrls.delete(k); // keep the newest at the tail
+  targetBlobUrls.set(k, { url, at: Date.now() });
+  while (targetBlobUrls.size > 400) {
+    const first = targetBlobUrls.keys().next().value;
+    if (first) targetBlobUrls.delete(first);
+  }
+  const obj = {};
+  for (const [key, val] of targetBlobUrls) obj[key] = val;
+  chrome.storage.session.set({ [TARGETS_KEY]: obj }).catch(() => {});
+}
+
+/** Bind every handle the overlay sent (blobKey, blob URL and opaque element id). */
+function bindElementHandles(tabId, frameId, msg, url) {
+  for (const handle of [msg.blobKey, msg.blobSrc, msg.elId]) {
+    if (handle) bindTargetBlob(tabId, frameId, handle, url);
+  }
+}
+
+/**
+ * Remember the binding on the tab's scan row too, so it lives and dies with
+ * the tab's scan instead of only with the service worker's memory.
+ */
+async function saveScanTarget(tabId, frameId, handles, url) {
+  const list = (Array.isArray(handles) ? handles : [handles]).filter(Boolean);
+  if (!list.length || !url || tabId == null || tabId < 0) return;
+  try {
+    await withScanLock(tabId, async () => {
+      const scan = await readScan(tabId);
+      const targets = { ...(scan.targets || {}) };
+      for (const handle of list) {
+        targets[targetKey(tabId, frameId, handle)] = { url, at: Date.now() };
+      }
+      const keys = Object.keys(targets);
+      if (keys.length > 120) {
+        keys.sort((a, b) => targets[a].at - targets[b].at);
+        for (const old of keys.slice(0, keys.length - 120)) delete targets[old];
+      }
+      scan.targets = targets;
+      await writeScan(tabId, scan);
+    });
+  } catch {
+    /* best-effort */
+  }
+}
+
+/**
+ * Per-item identifier tokens only — never generic page chrome.
+ *
+ * The old implementation collected every long token from the whole page URL
+ * (including a social post's own id or query params that every video link
+ * shares) and from the page title, so one unrelated digit run matched every
+ * stream in the tab. Here a token is either a numeric media id (8+ digits) or
+ * a digit-bearing path segment / query value of a *media* URL or the poster.
+ * A full page URL is NOT tokenised; only the element's own identifier fields
+ * are passed in by the caller.
+ */
+function itemTokensOf(raw) {
+  const out = new Set();
+  const s = str(raw).trim();
+  if (!s) return out;
+  let u = null;
+  try {
+    u = new URL(s);
+  } catch {
+    // Not a URL: a bare key or label. Long numeric ids still count.
+    for (const m of s.matchAll(/(\d{8,})/g)) out.add(m[1]);
+    return out;
+  }
+  for (const m of s.matchAll(/(\d{8,})/g)) out.add(m[1]);
+  for (const part of u.pathname.split("/")) {
+    if (!part || part.length < 8) continue;
+    const clean = part.replace(/\.[A-Za-z0-9]{1,6}$/, "");
+    if (clean.length >= 8 && /\d/.test(clean) && /^[A-Za-z0-9_-]+$/.test(clean)) out.add(clean);
+  }
+  for (const [, value] of u.searchParams) {
+    const v = str(value).trim();
+    if (v.length >= 8 && /\d/.test(v) && /^[A-Za-z0-9_-]+$/.test(v)) out.add(v);
+  }
+  return out;
+}
+
+/** All identifier tokens a scan row carries, from its URL, poster and id. */
+function rowTokensOf(item) {
+  const out = new Set();
+  if (item.posterId) out.add(String(item.posterId));
+  for (const t of itemTokensOf(item.url)) out.add(t);
+  for (const t of itemTokensOf(item.poster)) out.add(t);
+  return out;
+}
+
+/** Is a row usable as a one-click download target (not audio, not a segment)? */
+function usableTargetRow(i) {
+  if (!i || i.placeholder || !i.url || /^blob:/i.test(i.url)) return false;
+  if (i.kind === "unresolved") return false;
+  if (i.audioOnly || i.audioRendition) return false;
+  if (isAudioOnlyExt(extOf(i.url))) return false;
+  if (isAudioRenditionUrl(i.url)) return false;
+  if (/^audio\//i.test(String(i.contentType || i.mime || ""))) return false;
+  // A bare fMP4/TS/DASH fragment — e.g. `seg0.m4s` or `init.mp4` — is a piece
+  // of a video, never a downloadable target. Downloading one produces a file
+  // with no moov (VERIFY_FAILED: no moov box). Suppress it when its filename
+  // says fragment/init/segment/chunk, or a playlist exists in its folder.
+  if (i.fragment || isFragmentFilename(i.url)) return false;
+  if ((SEGMENT_EXT.test(i.url) || SOFT_SEGMENT_EXT.test(i.url)) && scanFragmentSibling(i)) return false;
+  return true;
+}
+
+/** Does the scan row's folder hold a playlist (or another fragment marker)? */
+function scanFragmentSibling(item) {
+  if (!item || !item.url) return false;
+  const dir = segmentDir(item.url);
+  if (!dir) return false;
+  const parent = parentDir(dir);
+  const seen = item._scanItems || null;
+  if (!Array.isArray(seen)) return false;
+  const matches = (u) => {
+    const d = segmentDir(u);
+    return d === dir || (parent && d === parent);
+  };
+  return seen.some((other) => other && other !== item && other.url && !other.placeholder && PLAYLIST_RE.test(other.url) && matches(other.url));
+}
+
+/**
+ * Do two URLs belong to the same stream group?
+ *
+ * Same URL always does. A master playlist and a variant/rendition living in a
+ * nested directory under it do. Two sibling playlists (`a.m3u8` and `b.m3u8` in
+ * one folder) are DIFFERENT videos — treating a shared folder as identity was
+ * exactly how a feed's two posts in the same CDN bucket got confused.
+ */
+function sameStreamGroup(a, b) {
+  if (!a || !b) return false;
+  if (a === b || normalizeUrl(a) === normalizeUrl(b)) return true;
+  const da = segmentDir(a);
+  const db = segmentDir(b);
+  if (!da || !db || da === db) return false;
+  if (PLAYLIST_RE.test(a) && db.startsWith(da)) return true;
+  if (PLAYLIST_RE.test(b) && da.startsWith(db)) return true;
+  // One level up: `/x/master.m3u8` beside `/v0/index.m3u8` is a common shape
+  // only when the playlist path itself is the parent directory's root file.
+  const pa = parentDir(da);
+  const pb = parentDir(db);
+  if (PLAYLIST_RE.test(a) && pb && pb === da) return true;
+  if (PLAYLIST_RE.test(b) && pa && pa === db) return true;
+  return false;
+}
+
+/**
+ * Rank the scan rows that belong to the clicked `blob:` element by evidence
+ * specificity. Returns `[]` when nothing proves this element owns a row — the
+ * caller then probes the player once rather than picking across the tab.
+ *
+ * Tiers, strongest first:
+ *   1. exact URL the element exposed (`currentSrc` / `<source>`);
+ *   2. a media URL from this element's own recent playback (Resource Timing
+ *      entries captured around `play` by the overlay) matching a row exactly;
+ *   3. a remembered binding for this element (or its exact blob URL);
+ *   4. a media id shared with the row (poster, data attributes or blobKey vs URL/poster);
+ *   5. the element's own label equal to the row's title (never page title);
+ *   6. a live probe target supplied by the caller (`probeUrls`);
+ *   7. same sub-frame when the element lives in a frame.
+ */
+function markFragmentRows(items) {
+  const list = Array.isArray(items) ? items : [];
+  for (const it of list) if (it && typeof it === "object") it._scanItems = list;
+  return list;
+}
+
+function rankBlobTargets(items, { msg, frameId, bindings, scan }) {
+  const real = markFragmentRows(items).filter(usableTargetRow);
+  if (!real.length) return [];
+
+  const byUrl = (url) => {
+    if (!url) return [];
+    const norm = normalizeUrl(url);
+    return real.filter((i) => i.url === url || (norm && i.normalized === norm));
+  };
+  const byBinding = (bind) => {
+    if (!bind || !bind.url) return [];
+    const norm = normalizeUrl(bind.url);
+    const hit = real.filter((i) => {
+      if (i.url === bind.url || (norm && i.normalized === norm)) return true;
+      return sameStreamGroup(i.url, bind.url);
+    });
+    return hit.length ? hit : [];
+  };
+
+  // 1. Exact non-blob URLs the element itself exposed.
+  const directUrls = [msg.src, ...(Array.isArray(msg.sources) ? msg.sources : [])]
+    .map((u) => str(u).trim())
+    .filter((u) => u && !/^(blob:|data:)/i.test(u));
+  for (const url of directUrls) {
+    const hit = byUrl(url);
+    if (hit.length) return hit;
+  }
+
+  // 2. Recent media resources around this element's playback. `msg.recent` is
+  //    newest-first (the overlay reads performance entries); the first one
+  //    the scan knows is the stream this player was just pulling.
+  const recent = (Array.isArray(msg.recent) ? msg.recent : []).map((u) => str(u).trim()).filter(Boolean);
+  for (const url of recent) {
+    const hit = byUrl(url);
+    if (hit.length) return hit;
+  }
+
+  // 3. Remembered bindings: element handles, then the exact blob URL.
+  if (bindings) {
+    for (const handle of [msg.blobKey, msg.blobSrc, msg.elId]) {
+      if (!handle) continue;
+      const hit = byBinding(bindings[targetKey(msg.tabId, frameId, handle)]);
+      if (hit.length) return hit;
+      if (scan && scan.targets) {
+        const hit2 = byBinding(scan.targets[targetKey(msg.tabId, frameId, handle)]);
+        if (hit2.length) return hit2;
+      }
+    }
+    const blobSrc = str(msg.blobSrc);
+    if (blobSrc) {
+      for (const [k, v] of Object.entries(bindings)) {
+        if (str(k).startsWith(`${msg.tabId}:`) && str(k).endsWith(`:${blobSrc}`)) {
+          const hit = byBinding(v);
+          if (hit.length) return hit;
+        }
+      }
+    }
+  }
+
+  // 4. Media-id tokens carried by THIS element (poster, data attrs, blob URL).
+  const tokens = new Set();
+  for (const src of [msg.blobKey, msg.poster, msg.src, msg.blobSrc]) {
+    for (const t of itemTokensOf(src)) tokens.add(t);
+  }
+  const blobKey = str(msg.blobKey);
+  if (blobKey && blobKey.length >= 5 && !/^el-[a-z0-9]+$/.test(blobKey)) tokens.add(blobKey);
+  if (tokens.size) {
+    const strong = real.filter((i) => {
+      const rowToks = rowTokensOf(i);
+      for (const t of tokens) {
+        if (rowToks.has(t)) return true;
+        const key = t.toLowerCase();
+        if (key.length >= 6) {
+          if (String(i.url || "").toLowerCase().includes(key) || String(i.poster || "").toLowerCase().includes(key)) return true;
+        }
+      }
+      return false;
+    });
+    if (strong.length) {
+      // Two DIFFERENT streams sharing a random number on the page is not
+      // identity evidence unless one is the row's own posterId or they all
+      // live in one playlist folder (master + child variant).
+      const explicit = strong.some((i) => tokens.has(i.posterId));
+      const dirs = new Set(strong.map((i) => segmentDir(i.url)));
+      if (explicit || dirs.size <= 1 || strong.length === 1) return strong;
+    }
+  }
+
+  // 5. The element's own label against the row's title. Never the page title:
+  //    every row on a feed shares it, so it identifies nothing.
+  const ownTitle = str(msg.itemTitle).trim().toLowerCase();
+  if (ownTitle && ownTitle.length >= 2 && ownTitle !== str(msg.title).trim().toLowerCase()) {
+    const byOwn = real.filter((i) => {
+      const t = str(i.title).trim().toLowerCase();
+      if (!t) return false;
+      if (t === ownTitle) return true;
+      return t.replace(/\.[a-z0-9]{1,5}$/, "") === ownTitle;
+    });
+    if (byOwn.length) return byOwn;
+  }
+
+  // 6. Playback state from the live element (`msg.play`).
+  const state = msg.play && typeof msg.play === "object" ? msg.play : null;
+  if (state) {
+    if (state.playlistUrl) {
+      const hit = byUrl(state.playlistUrl);
+      if (hit.length) return hit;
+    }
+    const cur = Number(state.currentTime);
+    const dur = Number(state.duration);
+    if (Number.isFinite(cur) && Number.isFinite(dur) && dur > 0.4) {
+      const timeMatches = real.filter((i) => {
+        if (i.playStart == null || !i.lastPlayedAt) return false;
+        const elapsed = (Date.now() - i.lastPlayedAt) / 1000;
+        if (elapsed > 600) return false; // stale
+        const expected = Number(i.playStart) + (cur >= 1 ? cur - 1 : 0);
+        const within = 1.2 + cur * 0.08;
+        if (cur >= 1 && Math.abs(expected - cur) > within) return false;
+        if (num(i.duration) > 0 && Math.abs(num(i.duration) - dur) > Math.max(3, dur * 0.25)) return false;
+        return true;
+      });
+      if (timeMatches.length === 1) return timeMatches;
+      if (timeMatches.length > 1) {
+        const byDur = timeMatches.filter((i) => num(i.duration) > 0 && Math.abs(num(i.duration) - dur) <= 1.5);
+        if (byDur.length) return byDur;
+      }
+    }
+  }
+
+  // 7. Rows returned by a play probe (supplied by overlayDownload).
+  if (Array.isArray(msg.probeUrls) && msg.probeUrls.length) {
+    const hit = real.filter((i) => msg.probeUrls.some((u) => sameStreamGroup(u, i.url) || u === i.url));
+    if (hit.length) return hit;
+  }
+
+  // 8. Same sub-frame (the tab may also hold a top-frame player).
+  if (typeof frameId === "number" && frameId > 0) {
+    const byFrame = real.filter((i) => i.frameId === frameId);
+    if (byFrame.length) return byFrame;
+  }
+  return [];
+}
+
+/**
+ * Ask the page to briefly play the clicked element so its stream is fetched.
+ * Resolves with the overlay's answer, or null when no content script answers.
+ */
+function probePlayInTab(tabId, blobKey) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    try {
+      const p = chrome.tabs.sendMessage(tabId, { type: "PROBE_PLAY", blobKey });
+      if (p && typeof p.then === "function") {
+        p.then((r) => finish(r), () => finish(null));
+      } else {
+        finish(null);
+      }
+    } catch {
+      finish(null);
+    }
+    setTimeout(() => finish(null), 1800);
+  });
+}
+
+// Request traffic seen while a probe is running, by tab: lets the resolver
+// recognise a stream even when its row was already in the scan (so it is not
+// in the "new rows" difference). Segment dirs are enough to identify a group.
+function noteProbeTraffic(tabId, url) {
+  if (!activeProbes.length) return;
+  const dir = segmentDir(url);
+  if (!dir) return;
+  for (const probe of activeProbes) if (probe.tabId === tabId) probe.dirs.add(dir);
+}
+
+/** Mark a row as observed alive during a play probe (time-tier evidence). */
+async function noteProbeStreamRow(tabId, url) {
+  if (!activeProbes.some((p) => p.tabId === tabId)) return;
+  try {
+    await withScanLock(tabId, async () => {
+      const scan = await readScan(tabId);
+      const norm = normalizeUrl(url);
+      const hit = (scan.items || []).find((i) => i && !i.placeholder && (i.url === url || i.normalized === norm));
+      if (!hit) return;
+      hit.lastPlayedAt = Date.now();
+      if (hit.playStart == null) hit.playStart = 0;
+      await writeScan(tabId, scan);
+    });
+  } catch {
+    /* advisory */
+  }
+}
+
+/**
+ * Resolve rows for the clicked element when evidence ranking found none:
+ * try a short play probe, then accept the tab-wide pool ONLY when the tab
+ * holds a single stream group (a single-player page where guessing cannot
+ * pick the wrong video). Otherwise refuse with a clear message instead of
+ * downloading a random neighbour.
+ */
+async function resolveBlobTarget(tabId, frameId, msg) {
+  const scan = await readScan(tabId);
+  const bindings = { ...(scan.targets || {}) };
+  for (const [k, v] of targetBlobUrls) bindings[k] = v;
+
+  let scoped = rankBlobTargets(scan.items || [], { msg: { ...msg, tabId }, frameId, bindings, scan });
+  if (scoped.length) return { scoped, probed: false };
+
+  // Probe the clicked player once: play it briefly and see which stream's
+  // requests appear.
+  const probe = { tabId, dirs: new Set() };
+  activeProbes.push(probe);
+  try {
+    const before = new Set((scan.items || []).filter((i) => i.url).map((i) => i.url));
+    const started = await probePlayInTab(tabId, str(msg.blobKey));
+    if (started && started.ok) {
+      await new Promise((r) => setTimeout(r, started.playing ? 1400 : 500));
+      const fresh = await readScan(tabId);
+      const freshItems = fresh.items || [];
+      const probeUrls = freshItems
+        .filter((i) => i && !i.placeholder && i.url && !before.has(i.url))
+        .map((i) => i.url);
+      const hits = freshItems.filter(
+        (i) => i && !i.placeholder && i.url && probe.dirs.size && probe.dirs.has(segmentDir(i.url))
+      );
+      const probedRank = rankBlobTargets(freshItems, {
+        msg: { ...msg, tabId, probeUrls },
+        frameId,
+        bindings: { ...bindings, ...(fresh.targets || {}) },
+        scan: fresh,
+      });
+      // A row already in the scan whose directory just got traffic is this
+      // player's stream, even though it is not "new".
+      const merged = probedRank.length
+        ? probedRank
+        : hits.length
+          ? hits
+          : rankBlobTargets(freshItems, { msg: { ...msg, tabId, probeUrls: hits.map((i) => i.url) }, frameId, bindings, scan: fresh });
+      if (merged.length) {
+        const best = pickBestOverlayRow(merged);
+        if (best) {
+          bindElementHandles(tabId, frameId, msg, best.url);
+          await saveScanTarget(tabId, frameId, [msg.blobKey, msg.blobSrc, msg.elId], best.url);
+        }
+        return { scoped: merged, probed: true };
+      }
+    }
+  } catch {
+    /* probe is advisory */
+  } finally {
+    const at = activeProbes.indexOf(probe);
+    if (at >= 0) activeProbes.splice(at, 1);
+  }
+
+  // Last resort: only a tab that genuinely holds ONE stream is unambiguous.
+  const usable = markFragmentRows(scan.items || []).filter(usableTargetRow);
+  if (usable.length) {
+    const allSameGroup = usable.every((i) => sameStreamGroup(usable[0].url, i.url));
+    if (allSameGroup) return { scoped: usable, probed: true, singleGroup: true };
+  }
+
+  return { scoped: [], probed: true, ambiguous: true };
+}
+
+/** Shared long numeric media id (Twitter's amplify_video id, etc.). */
+function sharedMediaId(a, b) {
+  const ia = String(a || "").match(/\d{8,}/g) || [];
+  for (const t of ia) if (String(b || "").includes(t)) return true;
+  return false;
+}
+
+/**
+ * Given an audio-rendition playlist (e.g. X's `/pl/mp4a/128000/x.m3u8`), find
+ * the full video playlist it belongs to in the same tab's scan: a non-audio
+ * HLS row sharing its media id and living one directory above (X puts audio
+ * under `/pl/mp4a/...` and the master at `/pl/<hash>.m3u8`). Returns null when
+ * there is genuinely only an audio stream on the page.
+ */
+function findVideoParentItem(items, audioUrl) {
+  if (!audioUrl) return null;
+  const dir = segmentDir(audioUrl);
+  const candidates = (items || []).filter((i) => {
+    if (!i || i.placeholder || !i.url || i.url === audioUrl) return false;
+    if (i.kind !== KIND.HLS) return false;
+    if (i.audioOnly || i.audioRendition || isAudioRenditionUrl(i.url)) return false;
+    return true;
+  });
+  const byId = candidates.filter((i) => sharedMediaId(audioUrl, i.url));
+  const pool = byId.length
+    ? byId
+    : candidates.filter((i) => {
+        const d = segmentDir(i.url);
+        return d && dir && dir.startsWith(d) && d !== dir;
+      });
+  if (!pool.length) return null;
+  // Prefer the master-like playlist (a shallower directory), then the newest.
+  return [...pool].sort((a, b) => {
+    const da = segmentDir(a.url).length;
+    const db = segmentDir(b.url).length;
+    if (da !== db) return da - db;
+    return (b.discoveredAt || 0) - (a.discoveredAt || 0);
+  })[0];
+}
+
+/** Best row within a matched group: master HLS first, then newest. */
+function pickBestOverlayRow(rows) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const preferred = rows.filter((i) => i && !(i.audioRendition || isAudioRenditionUrl(i.url)));
+  if (preferred.length) rows = preferred;
+  const hls = rows.filter((i) => i && i.kind === KIND.HLS);
+  // A master playlist is recognisably above its child variants: its director
+  // is an ancestor of the child's. Prefer it even when LIST_VARIANTS has never
+  // been called for this URL (so masterishUrls does not know it yet).
+  const isMasterLike = (i) => {
+    if (masterishUrls.has(i.url)) return true;
+    if (i.kind !== KIND.HLS) return false;
+    const dir = segmentDir(i.url);
+    if (!dir) return false;
+    return !hls.some((j) => {
+      if (j === i) return false;
+      const d = segmentDir(j.url);
+      return d && d !== dir && d.startsWith(dir);
+    });
+  };
+  const rank = (i) => {
+    if (i.kind === KIND.HLS) return isMasterLike(i) ? 0 : 1;
+    if (i.kind === KIND.DASH) return 2;
+    if (i.kind === KIND.DIRECT) return 3;
+    return 4;
+  };
+  return [...rows].sort((a, b) => {
+    const d = rank(a) - rank(b);
+    if (d) return d;
+    return (b.discoveredAt || 0) - (a.discoveredAt || 0);
+  })[0];
+}
+
 /**
  * The URL the on-page Download button should use, resolved from whatever the
- * page can tell us.
- *
- * A `blob:` (MSE) source has no fetchable URL of its own; the real media was
- * already seen by `webRequest` and sits in this tab's scan, so the freshest
- * non-blob row for the frame/tab is used. An ordinary `http(s)` source is
- * reported to the scan (so the panel shows it too) and used directly.
+ * page can tell us. A non-blob source resolves directly; a `blob:` (MSE)
+ * source is matched to a scan row by element-specific evidence and, when
+ * needed, a one-shot play probe — never by blindly taking the newest row.
  */
 async function overlayDownload(senderTab, msg, frameId) {
   const tabId = senderTab != null && senderTab >= 0 ? senderTab : msg.tabId;
   if (tabId == null || tabId < 0) return { ok: false, error: "no tab" };
+  await hydrateTargetBlobs();
 
   const src = str(msg.src);
   const isBlob = !src || /^blob:/i.test(src) || /^data:/i.test(src);
+  const handles = [msg.blobKey, msg.blobSrc, msg.elId].filter(Boolean);
 
   if (!isBlob) {
-    // Non-blob: if the element exposed several URLs (<source> children), prefer
-    // the one the tab's scan already knows and is downloadable, instead of
-    // blindly using currentSrc (which can be empty or a poster/iframe URL).
-    const known = pickNonBlobTarget((await readScan(tabId)).items || [], [src, ...(Array.isArray(msg.sources) ? msg.sources : [])]);
+    const all = markFragmentRows((await readScan(tabId)).items || []);
+    const known = pickNonBlobTarget(all, [src, ...(Array.isArray(msg.sources) ? msg.sources : [])]);
+    const audioKnown = !!(known && known.url && (known.audioRendition || isAudioRenditionUrl(known.url)));
+    if (audioKnown) {
+      // The element points at an audio rendition: download the full video
+      // playlist in the same group instead of saving an audio-only file.
+      const parent = findVideoParentItem(all, known.url);
+      if (parent) {
+        bindElementHandles(tabId, frameId, msg, parent.url);
+        await saveScanTarget(tabId, frameId, handles, parent.url);
+        const job = await startJob({ tabId, item: parent, variant: null, mode: "download" });
+        return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+      }
+      // No video parent exists: this really is an audio-only stream, so let
+      // the ordinary engine save it (resolveHls labels it audio -> .m4a).
+      if (!known.placeholder) {
+        bindElementHandles(tabId, frameId, msg, known.url);
+        await saveScanTarget(tabId, frameId, handles, known.url);
+        const job = await startJob({ tabId, item: known, variant: null, mode: "download" });
+        return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+      }
+    }
+    const fragmentSrc = !known && isFragmentFilename(src);
+    if ((known && known.url && !known.placeholder && !usableTargetRow(known)) || fragmentSrc) {
+      // The element points at a fragment/init/segment or audio track: resolve
+      // to the complete video in the same folder (a playlist) instead of
+      // starting a job on a piece that can only fail verification.
+      const resolved = await resolveBlobTarget(tabId, frameId, { ...msg, src: "", sources: [] });
+      const pool = markFragmentRows(resolved.scoped).filter(usableTargetRow);
+      if (pool.length) {
+        const best = pickBestOverlayRow(pool);
+        if (best) {
+          bindElementHandles(tabId, frameId, msg, best.url);
+          await saveScanTarget(tabId, frameId, handles, best.url);
+          const job = await startJob({ tabId, item: best, variant: null, mode: "download" });
+          return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+        }
+      }
+      return { ok: false, error: "این نشانی یک قطعهٔ ویدیو است، نه فایل کامل؛ از پنل خودِ پلی‌لیست را دانلود کن" };
+    }
     if (known && known.url && !known.placeholder) {
-      if (msg.blobKey) bindTargetBlob(tabId, frameId, msg.blobKey, known.url);
+      bindElementHandles(tabId, frameId, msg, known.url);
+      await saveScanTarget(tabId, frameId, handles, known.url);
       const job = await startJob({ tabId, item: known, variant: null, mode: "download" });
       return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
     }
-    // Non-blob: let the ordinary detection see it (it is what fills the panel)
-    // and start a job from it, exactly like the panel's own Download.
     const item = await addDetected(tabId, {
       url: src,
       poster: msg.poster || "",
@@ -1198,35 +1882,33 @@ async function overlayDownload(senderTab, msg, frameId) {
     });
     if (!item) return { ok: false, error: "نشانی قابل دانلودی پیدا نشد" };
     if (item.placeholder || !item.url) return { ok: false, error: "این ویدیو نشانی قابل دانلود ندارد" };
-    // Remember the URL that the user explicitly clicked so a later one-click
-    // from the same element (or the same frame) prefers exactly this video.
-    if (msg.blobKey) bindTargetBlob(tabId, frameId, msg.blobKey, item.url);
+    bindElementHandles(tabId, frameId, msg, item.url);
+    await saveScanTarget(tabId, frameId, handles, item.url);
     const job = await startJob({ tabId, item, variant: null, mode: "download" });
     return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
   }
 
-  // blob: (MSE): resolve the real stream webRequest already saw for this tab.
-  const scan = await readScan(tabId);
-  // On a page with MULTIPLE players (a feed, a list, a grid) the tab-wide scan
-  // holds every video's stream. Picking the newest or highest-ranked row across
-  // the whole tab is exactly how clicking Download on video A lands video B.
-  // Resolve THIS element first: by the stable blob key the overlay sent, by
-  // frame, by poster/posterId, and by title — and only fall back to the tab-wide
-  // pool when the page gave us nothing to distinguish this player.
-  const scoped = pickBlobTarget(scan.items || [], { msg: { ...msg, tabId }, frameId });
-  const { all, candidates, pool } = await collectOverlayCandidates(tabId, scoped || null);
-  if (!candidates.length) {
+  const resolved = await resolveBlobTarget(tabId, frameId, msg);
+  if (!resolved.scoped.length) {
+    if (resolved.ambiguous) {
+      return {
+        ok: false,
+        error:
+          "این ویدیو به‌طور قطعی شناسایی نشد؛ یک‌بار پخشش کن و دوباره بزن، یا از پنل دانلودش کن",
+      };
+    }
     return { ok: false, error: "این ویدیو از استریم محافظت‌شده می‌آید؛ برای ذخیره از دکمهٔ «ضبط» استفاده کن" };
   }
-  const item = pool[0];
+
+  const usable = markFragmentRows(resolved.scoped).filter(usableTargetRow);
+  const item = pickBestOverlayRow(usable.length ? usable : resolved.scoped);
+  if (!item) return { ok: false, error: "این ویدیو نشانی قابل دانلود ندارد" };
+
   // A live HLS stream can only be recorded, not snapshotted. The playlist's own
-  // "is it live?" answer is the only honest test, so it is asked for here rather
-  // than guessed from the URL.
+  // "is it live?" answer is the only honest test, so it is asked for here
+  // rather than guessed from the URL.
   let live = false;
   if (item.kind === KIND.HLS) {
-    // The live check is only used to decide recording vs a VOD snapshot; the
-    // worker resolves and snapshots a live playlist anyway. Never let a slow
-    // playlist fetch hold up the one-click download for several seconds.
     try {
       const info = await Promise.race([
         sendToOffscreen({ type: "OFFSCREEN_LIST_VARIANTS", url: item.url }),
@@ -1237,212 +1919,10 @@ async function overlayDownload(senderTab, msg, frameId) {
       /* fall through to a normal download */
     }
   }
-  if (msg.blobKey) bindTargetBlob(tabId, frameId, msg.blobKey, item.url);
+  bindElementHandles(tabId, frameId, msg, item.url);
+  await saveScanTarget(tabId, frameId, handles, item.url);
   const job = await startJob({ tabId, item, variant: null, mode: live ? "live" : "download" });
   return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live };
-}
-
-/**
- * Candidates from the tab-wide scan, ranked (best first) for a blob: player
- * download. Kept as one helper so the scoped target and the tab-wide fallback
- * can never rank differently.
- */
-async function collectOverlayCandidates(tabId, scopedItems) {
-  const dedupe = (list) => {
-    const seen = new Map();
-    for (const i of list) {
-      if (!i) continue;
-      const key = i.normalized || i.url;
-      if (!key) continue;
-      const prev = seen.get(key);
-      if (!prev || (i.discoveredAt || 0) > (prev.discoveredAt || 0)) seen.set(key, i);
-    }
-    return [...seen.values()];
-  };
-
-  const filterUsable = (list) =>
-    list.filter(
-      (i) =>
-        i &&
-        !i.placeholder &&
-        i.url &&
-        !/^blob:/i.test(i.url) &&
-        i.kind !== "unresolved" &&
-        // Never grab a bare audio track: a separate `.m4a`/`.aac`/`.mp3` file, an
-        // audio-only HLS rendition, or — the YouTube/`googlevideo` shape — a
-        // stream whose Content-Type is `audio/…` with no extension to key on.
-        !i.audioOnly &&
-        !isAudioOnlyExt(extOf(i.url)) &&
-        !/^audio\//i.test(String(i.contentType || i.mime || ""))
-    );
-
-  const rank = (i) => {
-    if (i.kind === KIND.HLS) return masterishUrls.has(i.url) ? 0 : 1;
-    if (i.kind === KIND.DASH) return 2;
-    if (i.kind === KIND.DIRECT) return 3;
-    return 4;
-  };
-
-  const sortPool = (pool) =>
-    pool.sort((a, b) => {
-      const d = rank(a) - rank(b);
-      if (d) return d;
-      return (b.discoveredAt || 0) - (a.discoveredAt || 0);
-    });
-
-  const isSegmentUrl = (u, candidates) =>
-    SEGMENT_EXT.test(u) &&
-    candidates.some((c) => c !== null && PLAYLIST_RE.test(c.url) && segmentDir(c.url) === segmentDir(u));
-
-  // 1. Element-scoped candidates (exact target the user clicked), if any.
-  const scopedList = filterUsable(dedupe(scopedItems || []));
-  if (scopedList.length) {
-    const usable = scopedList.filter((i) => !isSegmentUrl(i.url, scopedList));
-    const pool = sortPool(usable.length ? usable : scopedList);
-    return { all: scopedList, candidates: scopedList, pool };
-  }
-
-  // 2. Tab-wide fallback (single-player pages, or a page that never identified
-  //    the player).
-  const all = dedupe((await readScan(tabId)).items || []);
-  const candidates = filterUsable(all);
-  if (!candidates.length) return { all, candidates, pool: [] };
-  const usable = candidates.filter((i) => !isSegmentUrl(i.url, candidates));
-  const pool = sortPool(usable.length ? usable : candidates);
-  return { all, candidates, pool };
-}
-
-/**
- * For a non-blob overlay button: pick which detected source belongs to the
- * clicked element.
- *
- * A `<video src="/direct/sample.mp4">` carries its own URL in `src`, so that is
- * the obvious target. But a player that uses `<source>` children (or a
- * `<video>` whose `currentSrc` is an HLS playlist) may report an empty/other
- * `currentSrc` while the real stream sits in the scan. The overlay sends every
- * candidate URL it can see for the element; the FIRST one the scan already
- * knows is the element's real source — never whichever video happens to be
- * newest in the tab.
- */
-function pickNonBlobTarget(items, candidateUrls) {
-  const wanted = (Array.isArray(candidateUrls) ? candidateUrls : [])
-    .map((u) => str(u).trim())
-    .filter(Boolean);
-  for (const url of wanted) {
-    const norm = normalizeUrl(url);
-    const hit = items.find((i) => i && (i.url === url || (norm && i.normalized === norm)));
-    if (hit) return hit;
-  }
-  return null;
-}
-
-/**
- * Stable per-element download targets for blob: players.
- *
- * A `blob:` src is a page-local handle that identifies nothing outside the
- * element, so the overlay sends a stable `blobKey` (posterId / media id / a
- * random attribute on the element). The first successful download of that
- * element remembers which stream URL it resolved to; clicking the same element
- * again — or clicking a later element in the same frame — prefers it.
- */
-const targetBlobUrls = new Map(); // `${tabId}:${blobKey}` -> url
-function bindTargetBlob(tabId, frameId, blobKey, url) {
-  if (!blobKey || !url) return;
-  targetBlobUrls.set(`${tabId}:${frameId}:${blobKey}`, url);
-  if (targetBlobUrls.size > 200) {
-    const first = targetBlobUrls.keys().next().value;
-    if (first) targetBlobUrls.delete(first);
-  }
-}
-function targetBlobFor(tabId, frameId, blobKey) {
-  if (!blobKey) return "";
-  return targetBlobUrls.get(`${tabId}:${frameId}:${blobKey}`) || "";
-}
-
-/**
- * Pick which scan rows belong to the clicked `blob:` element.
- *
- * Signals, strongest first:
- *   1. a remembered target URL for this exact element,
- *   2. an explicit frameId match (an iframe player's streams live in its frame),
- *   3. a posterId / media-id token shared with the element's poster, title or
- *      the page URL (Twitter's `amplify_video/2130335…` shape),
- *   4. an itemTitle / page-title match when the page sends a specific title.
- *
- * Returns the matching rows (possibly empty: then the caller falls back to the
- * tab-wide pool, preserving old single-player behaviour).
- */
-function pickBlobTarget(items, { msg, frameId }) {
-  const real = (items || []).filter((i) => i && !i.placeholder && i.url && !/^blob:/i.test(i.url));
-  if (!real.length) return [];
-
-  // Exact URLs the element itself exposed (<video src>, <source src>, or a
-  // non-blob currentSrc that reached this branch). If the scan already knows
-  // one, that is unambiguously the clicked video.
-  const directUrls = [msg.src, ...(Array.isArray(msg.sources) ? msg.sources : [])]
-    .map((u) => str(u).trim())
-    .filter((u) => u && !/^(blob:|data:)/i.test(u));
-  if (directUrls.length) {
-    const exact = pickNonBlobTarget(real, directUrls);
-    if (exact) return [exact];
-  }
-
-  const blobKey = str(msg.blobKey);
-  const tabId = msg.tabId;
-  const remembered = tabId != null ? targetBlobFor(tabId, frameId, blobKey) : "";
-  if (remembered) {
-    const hit = real.filter((i) => i.url === remembered || i.normalized === normalizeUrl(remembered));
-    if (hit.length) return hit;
-  }
-
-  const tokens = new Set();
-  const addTokens = (s) => {
-    const t = idTokenOf(s);
-    if (t) tokens.add(t);
-    for (const m of String(s || "").matchAll(/[A-Za-z0-9_-]{8,}/g)) {
-      // Long alphanumeric ids in a path or query (e.g. `videoId=…`).
-      if (/\d/.test(m[0])) tokens.add(m[0]);
-    }
-  };
-  addTokens(blobKey);
-  addTokens(msg.poster);
-  addTokens(msg.pageUrl);
-  addTokens(msg.src);
-  for (const u of Array.isArray(msg.sources) ? msg.sources : []) addTokens(u);
-  addTokens(msg.itemTitle);
-  addTokens(msg.title);
-
-  const byToken = tokens.size
-    ? real.filter((i) => {
-        for (const t of tokens) {
-          if (i.posterId && i.posterId === t) return true;
-          if (String(i.url || "").includes(t)) return true;
-          if (i.poster && String(i.poster).includes(t)) return true;
-        }
-        return false;
-      })
-    : [];
-  if (byToken.length) return byToken;
-
-  const ownTitle = str(msg.itemTitle).trim();
-  if (ownTitle && ownTitle.length >= 2) {
-    const byOwn = real.filter((i) => str(i.title).trim() === ownTitle);
-    if (byOwn.length) return byOwn;
-  }
-
-  const title = str(msg.title).trim();
-  if (title && title.length >= 4) {
-    const byTitle = real.filter((i) => str(i.title).trim() === title);
-    if (byTitle.length) return byTitle;
-  }
-
-  // Same frame, if the element is in a sub-frame (the tab may also hold a
-  // top-frame player; the clicked player's streams belong to its own frame).
-  if (typeof frameId === "number" && frameId > 0) {
-    const byFrame = real.filter((i) => i.frameId === frameId);
-    if (byFrame.length) return byFrame;
-  }
-  return [];
 }
 
 /**
@@ -1481,8 +1961,22 @@ async function captureStart(senderTab, msg) {
 }
 
 async function captureChunk(msg) {
-  if (!msg || !msg.jobId) return { ok: false };
-  return sendToOffscreen({ type: "OFFSCREEN_CAPTURE_CHUNK", jobId: msg.jobId, data: msg.data });
+  if (!msg || !msg.jobId) return { ok: false, error: "no capture job" };
+  const reply = await sendToOffscreen({
+    type: "OFFSCREEN_CAPTURE_CHUNK",
+    jobId: msg.jobId,
+    data: msg.data,
+    seq: msg.seq,
+    final: !!msg.final,
+  });
+  if (reply && reply.ok === false) {
+    await updateJob(msg.jobId, (j) => ({
+      ...j,
+      note: reply.error || "recording chunk failed",
+      captureFailed: true,
+    })).catch(() => null);
+  }
+  return reply;
 }
 
 async function captureAbort(msg) {
@@ -1641,20 +2135,50 @@ function urlPath(raw) {
  * refresh exists the job keeps its URL and the retry runs against it, since the
  * caller has already re-applied the Referer rule and the fresh cookies.
  */
+function sameMediaIdentity(oldUrl, newUrl) {
+  if (!oldUrl || !newUrl) return false;
+  const a = normalizeUrl(oldUrl);
+  const b = normalizeUrl(newUrl);
+  if (a && a === b) return true;
+  const pa = urlPath(oldUrl);
+  const pb = urlPath(newUrl);
+  if (!pa.origin || pa.origin !== pb.origin || pa.path !== pb.path) return false;
+  // Same origin+path with a rotated query: only accept when the candidate
+  // names the same stream by a shared media id, or has an identical basename
+  // and no conflicting selector query parameters.
+  const qa = new URL(oldUrl);
+  const qb = new URL(newUrl);
+  const selectors = ["id", "v", "video", "videoId", "media", "mediaId", "clip", "clipId", "variant"];
+  for (const k of selectors) {
+    const va = qa.searchParams.get(k);
+    const vb = qb.searchParams.get(k);
+    if (va && vb && va !== vb) return false;
+  }
+  const shared = sharedMediaId(oldUrl, newUrl);
+  const baseA = pa.path.split("/").pop() || "";
+  const baseB = pb.path.split("/").pop() || "";
+  if (shared) return true;
+  if (baseA && baseA === baseB) return true;
+  return false;
+}
+
 async function refreshUrlForJob(job) {
   if (job.tabId == null || job.tabId < 0) return job;
+  const settings = await getSettings();
+  const oldVerdict = evaluateMediaEndpoint(job.url, { hasMediaExtension: true, evidence: "network-media", exceptions: settings.localExceptions || [] });
+  if (!oldVerdict.allowed) return job;
   await rescanTab(job.tabId);
   const after = await readScan(job.tabId);
 
-  const old = urlPath(job.url);
-  const fresh = after.items.find((i) => {
-    if (!i.url || i.url === job.url) return false;
-    const candidate = urlPath(i.url);
-    return candidate.path === old.path && candidate.origin === old.origin;
+  const candidates = after.items.filter((i) => {
+    if (!i.url || i.placeholder || i.url === job.url) return false;
+    const verdict = evaluateMediaEndpoint(i.url, { hasMediaExtension: true, evidence: "network-media", exceptions: settings.localExceptions || [] });
+    if (!verdict.allowed) return false;
+    return sameMediaIdentity(job.url, i.url);
   });
+  // Prefer an exact normalized match; otherwise the newest matching candidate.
+  const fresh = candidates.find((i) => normalizeUrl(i.url) === normalizeUrl(job.url)) || candidates[0];
   if (!fresh) {
-    // Nothing provably fresher: keep the URL we already have and say so, so the
-    // retry is reported against the address the user actually asked for.
     return (await updateJob(job.id, (j) => ({ ...j, note: "no fresher URL found; retrying the same address" }))) || job;
   }
 
@@ -1863,9 +2387,11 @@ async function settleDownload(downloadId, state) {
 
   if (state === "complete") {
     let filePath = "";
+    let dlBytes = 0;
     try {
       const [dl] = await chrome.downloads.search({ id: downloadId });
       filePath = dl ? dl.filename : "";
+      dlBytes = dl ? Number(dl.fileSize || dl.totalBytes || 0) : 0;
     } catch {
       /* ignore */
     }
@@ -1874,7 +2400,7 @@ async function settleDownload(downloadId, state) {
         error: null,
         note: "",
         stopping: false,
-        output: { path: filePath, format: j.format, size: j.bytes },
+        output: { path: filePath, format: j.format, size: dlBytes || j.bytes, verified: true },
       };
       // The browser says the file is on disk, so `done` is the truth even when
       // the state machine would rather not jump there from `interrupted`.
@@ -1966,15 +2492,28 @@ async function rescanTab(tabId) {
 
 // A new document in a tab invalidates the previous list.
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
-  if (changeInfo.status !== "loading") return;
-  try {
-    recentPlaylists.delete(tabId);
-    await withScanLock(tabId, () => chrome.storage.session.remove(SCAN_PREFIX + tabId));
-    await chrome.action.setBadgeText({ tabId, text: "" });
-  } catch {
-    /* tab closed */
+  if (changeInfo.status === "complete") {
+    // A navigation completed. If a fresh scan was written during this load
+    // (content script reported DETECTED before `complete`), keep it; only clear
+    // stale rows from a previous document, then ask for a new scan.
+    try {
+      recentPlaylists.delete(tabId);
+      await withScanLock(tabId, async () => {
+        const current = await readScan(tabId);
+        const fresh = current && Array.isArray(current.items) && current.items.some((i) => i.discoveredAt && Date.now() - i.discoveredAt < 5000);
+        if (!fresh) await chrome.storage.session.remove(SCAN_PREFIX + tabId);
+      });
+      const countNow = ((await readScan(tabId).catch(() => ({ items: [] }))).items || []).filter((i) => i && !i.placeholder && i.url).length;
+      await chrome.action.setBadgeText({ tabId, text: countNow ? String(countNow) : "" });
+    } catch {
+      /* tab closed */
+    }
+    // Storage (`scan:<tabId>` / `chrome.storage.session.onChanged`) is the single
+    // source of truth for the panel. Never broadcast an empty list here: a
+    // broadcast could arrive just after the content script's fresh DETECTED
+    // write and wipe the rows on screen. A fresh rescan covers the new page.
+    setTimeout(() => { rescanTab(tabId).catch(() => {}); }, 250);
   }
-  broadcast({ type: "SCAN_UPDATED", tabId, items: [], pageUrl: "", updatedAt: Date.now() });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -2049,11 +2588,21 @@ async function handleProgress(msg) {
     if (prevP) {
       clearTimeout(prevP.timer);
       pendingProgress.delete(jobId);
+      // Do not drop a merged non-urgent tick when an urgent event arrives:
+      // fold its numeric payload underneath the urgent one so the last byte
+      // count survives into the state write.
+      msg = { ...prevP.msg, ...msg };
     }
   }
   lastProgressWrite.set(jobId, Date.now());
 
   const updated = await updateJob(jobId, (j) => {
+    if (FINISHED_STATES.includes(j.state) && msg.state && !FINISHED_STATES.includes(msg.state) && !j.recovering) {
+      return j; // a late worker tick must not resurrect a finished job
+    }
+    if (FINISHED_STATES.includes(j.state) && !msg.state && !j.recovering) {
+      return j; // ignore late progress after completion/failure
+    }
     let next = { ...j };
     if (msg.note !== undefined) next.note = msg.note;
     if (msg.planFormat) next.format = msg.planFormat;
@@ -2267,6 +2816,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
 
+    case "NETWORK_STATUS": {
+      reply(networkStatus());
+      return false;
+    }
+
     case "GET_SETTINGS": {
       getSettings().then(
         (s) => reply(s),
@@ -2277,7 +2831,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     case "SET_SETTINGS": {
       (async () => {
-        const next = { ...(await getSettings()), ...(msg.settings || {}) };
+        const incoming = msg.settings || {};
+        const next = { ...(await getSettings()), ...incoming };
+        if ("localExceptions" in incoming) next.localExceptions = sanitizeExceptions(incoming.localExceptions);
+        if (typeof next.concurrency === "number") next.concurrency = Math.max(1, Math.min(8, Math.round(next.concurrency) || 4));
         await chrome.storage.local.set({ [SETTINGS_KEY]: next });
         reply(next);
       })();
@@ -2397,7 +2954,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     case "CAPTURE_CHUNK": {
       captureChunk(msg)
-        .then(() => reply({ ok: true }), (e) => reply({ ok: false, error: String(e) }));
+        .then((r) => reply(r || { ok: false, error: "no response" }), (e) => reply({ ok: false, error: String(e) }));
       return true;
     }
 
@@ -2441,7 +2998,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // segment. Only the first segment of a job broadcasts, so progress shows
       // immediately on a slow start.
       const track = msg.track === "audio" ? "audioSegments" : "segments";
-      updateJob(msg.jobId, (j) => ({
+      updateJob(msg.jobId, (j) => {
+        if (FINISHED_STATES.includes(j.state)) return j;
+        return {
         ...j,
         [track]: { ...(j[track] || {}), [msg.index]: { done: true, at: Date.now() } },
         progress: {
@@ -2451,7 +3010,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           percent:
             msg.segmentsTotal > 0 ? Math.min(100, Math.round((msg.segmentsDone / msg.segmentsTotal) * 100)) : 0,
         },
-      })).then(
+        };
+      }).then(
         (updated) => {
           const count = Object.keys((updated && updated[track]) || {}).length;
           if (count <= 1 || msg.segmentsDone === msg.segmentsTotal) {
