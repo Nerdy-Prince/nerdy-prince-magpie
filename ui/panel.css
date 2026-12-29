@@ -637,7 +637,6 @@ body.is-scanning .scan-pip {
   );
   transition: border-color var(--dur-base) var(--ease-out),
     box-shadow var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
-  animation: rise var(--dur-slow) var(--ease-out) both;
 }
 
 @keyframes rise {
@@ -977,7 +976,6 @@ body.is-scanning .scan-pip {
     color-mix(in srgb, var(--surface) 92%, transparent)
   );
   transition: border-color var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out);
-  animation: rise var(--dur-slow) var(--ease-out) both;
 }
 
 .job:hover {
@@ -1223,4 +1221,12 @@ body.is-scanning .scan-pip {
   .views {
     padding-inline: var(--space-6);
   }
+}
+
+/* Keep queue navigation and its status readable in a narrow side panel. */
+#queue-jump { flex-shrink: 0; }
+.job summary { cursor: pointer; font-size: var(--text-xs); color: var(--text-muted); }
+.job__meta { font-variant-numeric: tabular-nums; }
+@media (max-width: 500px) {
+  .statusbar:has(#queue-jump:not([hidden])) .np-sign { display: none; }
 }

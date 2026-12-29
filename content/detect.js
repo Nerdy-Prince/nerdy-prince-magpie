@@ -698,7 +698,64 @@
           return true;
         }
         pass();
+        reportYoutube();
         safeReply(sendResponse, { ok: true, frameUrl: location.href });
+        return true;
+      }
+
+      if (msg.type === "YT_FETCH_PLAYER") {
+        // Only the top YouTube document may answer: passive sign-in iframes in
+        // the same tab must not consume the message with their accounts.google
+        // origin (which answers 403/401).
+        if (window.top !== window || !/(^|\.)youtube\.com$/i.test(location.hostname)) return false;
+        // YouTube rejects requests whose Origin is a chrome-extension scheme.
+        // This fetch runs in the page's own origin, without account cookies,
+        // using the same public request the watch page itself makes.
+        (async () => {
+          try {
+            const id = String(msg.id || "");
+            if (!/^[\w-]{11}$/.test(id)) throw new Error("bad video id");
+            const raw = document.documentElement ? document.documentElement.innerHTML : "";
+            let visitor = String(msg.visitor || "") || /"visitorData"\s*:\s*"([^"]+)"/.exec(raw)?.[1] || "";
+            if (!visitor) {
+              // visitorData is embedded in ytcfg scripts and is required for an
+              // anonymous public player response. Fetch the public watch HTML
+              // from this page's origin without cookies just to read it.
+              try {
+                const hr = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(id)}&hl=en`, { credentials: "omit", signal: AbortSignal.timeout(15000) });
+                if (hr.ok) visitor = /"visitorData"\s*:\s*"([^"]+)"/.exec(await hr.text())?.[1] || "";
+              } catch { /* request below reports the refusal */ }
+            }
+            const request = (v) => fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+              method: "POST",
+              credentials: "omit",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                videoId: id,
+                context: { client: { clientName: "VISIONOS", clientVersion: "1.02", deviceMake: "Apple", deviceModel: "RealityDevice17,1", osName: "visionOS", osVersion: "26.5.23O471", hl: "en", ...(v ? { visitorData: v } : {}) } },
+                contentCheckOk: true, racyCheckOk: true,
+              }),
+            }).then(async (res) => ({ status: res.status, json: res.ok ? await res.json() : null }));
+            let result = await request(visitor);
+            if (!result.json && result.status === 403) {
+              // A cached visitor can expire; obtain a fresh one from a public
+              // HTML response on the same page origin and retry once.
+              let fresh = "";
+              try {
+                const hr = await fetch("https://www.youtube.com/watch?v=" + encodeURIComponent(id) + "&hl=en", { credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(15000) });
+                if (hr.ok) fresh = /"visitorData"\s*:\s*"([^"]+)"/.exec(await hr.text())?.[1] || "";
+              } catch { /* keep the 403 reply */ }
+              if (fresh) result = await request(fresh);
+            }
+            if (!result.json) {
+              safeReply(sendResponse, { ok: false, status: result.status, error: "YouTube player HTTP " + result.status });
+              return;
+            }
+            safeReply(sendResponse, { ok: true, meta: result.json });
+          } catch (e) {
+            safeReply(sendResponse, { ok: false, error: (e && e.message) || String(e) });
+          }
+        })();
         return true;
       }
 
@@ -758,6 +815,78 @@
   }
 
   startObserver();
+
+  // Dedicated YouTube detection. It reads only the public watch document;
+  // it does not hide from the page or bypass bot/sign-in checks. The worker
+  // resolves the public player metadata and the offscreen engine downloads.
+  let ytSent = "";
+  let ytPad = 0;
+  function reportYoutube() {
+    try {
+      const host = location.hostname.toLowerCase();
+      if (!/(^|\.)youtube\.com$/.test(host) || location.pathname !== "/watch") return;
+      const id = new URLSearchParams(location.search).get("v") || "";
+      if (!/^[\w-]{11}$/.test(id)) return;
+      const raw = document.documentElement ? document.documentElement.innerHTML : "";
+      // The public embedded player block has structured metadata. Re-read
+      // documentElement on each pass after late hydration; skip identical
+      // frames using length plus sampling instead of assuming first pass had it.
+      const p = /ytInitialPlayerResponse\s*=\s*\{/.exec(raw);
+      let player = null;
+      if (p) {
+        const from = raw.indexOf("{", p.index);
+        let depth = 0, q = false, esc = false;
+        for (let i = from; i < raw.length; i++) {
+          const c = raw[i];
+          if (q) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') q = false; }
+          else if (c === '"') q = true;
+          else if (c === "{") depth++;
+          else if (c === "}" && --depth === 0) {
+            try { player = JSON.parse(raw.slice(from, i + 1)); } catch { player = null; }
+            break;
+          }
+        }
+      }
+      // YouTube keeps visitorData in ytcfg or the inline config, not always in a
+      // bare attribute; the worker also fetches a fresh public watch HTML if
+      // the page did not expose one.
+      let visitor = /"visitorData"\s*:\s*"([^"]+)"/.exec(raw)?.[1] || "";
+      if (!visitor) { try { visitor = window.ytcfg?.get?.("VISITOR_DATA") || ""; } catch { /* isolated world */ } }
+      const base = raw.length ^ raw.charCodeAt(Math.min(raw.length - 1, 37)) * 31;
+      const sig = id + "|" + (player ? "1" : "0") + "|" + visitor + "|" + base;
+      if (!player && !/playabilityStatus/.test(raw)) {
+        // The extension's DOM parser may run before hydration; rows still come
+        // from generic detection until the dedicated metadata is present.
+        if (ytSent !== sig) { ytSent = sig; post({ type: "YT_DETECTED", id, pageUrl: location.href, title: document.title || "", visitor, player: null }); }
+        return;
+      }
+      if (ytSent === sig || orphaned || !contextAlive()) return;
+      ytSent = sig;
+      post({
+        type: "YT_DETECTED",
+        id,
+        pageUrl: location.href,
+        title: document.title || "",
+        visitor,
+        player,
+      });
+    } catch {
+      /* detection is best-effort */
+    }
+  }
+  reportYoutube();
+  let ytPasses = 0;
+  let lastHref = location.href;
+  const ytTimer = setInterval(() => {
+    if (orphaned || !contextAlive()) { clearInterval(ytTimer); return; }
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      ytSent = "";
+      reportYoutube();
+      return;
+    }
+    if (++ytPasses <= 12) reportYoutube();
+  }, 1500);
 
   // A few timed passes catch players that build their DOM late.
   let passes = 0;

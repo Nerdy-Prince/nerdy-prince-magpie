@@ -138,3 +138,26 @@ export function isFragmentFilename(url) {
 export function isSegmentUrl(url) {
   return /\.(ts|m4s|cmfv|cmfa|cmft)(?:[?#]|$)/i.test(String(url || ""));
 }
+
+// X stores its master under /pl/ but its opaque init and media pieces under
+// /vid/ and /aud/. A progressive MP4 has no start/end pair. Keep IDs as strings.
+export function xAssetKey(raw) {
+  if (!raw || !String(raw).includes('twimg.com')) return '';
+  try {
+    const url = new URL(raw);
+    const match = url.origin === 'https://pbs.twimg.com'
+      ? /^\/(amplify_video|ext_tw_video|tweet_video)_thumb\/(\d+)\//.exec(url.pathname)
+      : url.origin === 'https://video.twimg.com' && /^\/(amplify_video|ext_tw_video|tweet_video)\/(\d+)\//.exec(url.pathname);
+    return match ? `${match[1]}/${match[2]}` : '';
+  } catch { return ''; }
+}
+
+export function xMediaKey(raw, master = false) {
+  const key = xAssetKey(raw);
+  if (!key) return '';
+  const url = new URL(raw);
+  if (url.origin !== 'https://video.twimg.com') return '';
+  const path = url.pathname.slice(key.length + 2);
+  if (master) return /^pl\/[^/]+\.m3u8$/i.test(path) ? key : '';
+  return isSegmentUrl(path) || /^(?:vid|aud)\/(?:[\w.-]+\/)?\d+\/\d+\/(?:[^/]+\/)*[^/]+\.(?:mp4|m4a)$/i.test(path) ? key : '';
+}

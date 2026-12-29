@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// The "unavailable" shelf: a source whose preview could not be produced (or
-// whose address the network proved dead) must be moved OUT of the main list —
+// A proven dead address (not simply a missing preview) moves out of the main list —
 // below a divider, dimmed and folded — while a working source stays up top.
 // Nothing may be lost, and the move must be reversible: a source that becomes
 // reachable again must climb back into the main list.
@@ -92,6 +91,10 @@ try {
   check("the dead source is moved onto the shelf", !!dead && dead.aside, JSON.stringify(dead));
   check("the panel keeps both finds (nothing is lost)", state.rows.length === 2, `${state.rows.length} row(s)`);
   check("the divider separates the two groups", state.divider, JSON.stringify(state));
+
+  await panel.evaluate(`return await chrome.runtime.sendMessage({type:'RESCAN',tabId:${tabId}});`);
+  const rescanned = await panel.evaluate(`return await chrome.runtime.sendMessage({type:'GET_SCAN',tabId:${tabId}});`);
+  check("a DOM rescan does not revive a missing file", rescanned.items.some(i => /not-there/.test(i.url) && i.status === "gone"));
 
   // The shelf folds away by default when the main list has content.
   check(

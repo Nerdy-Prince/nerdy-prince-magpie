@@ -6,6 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { test } from "node:test";
+import { parseTracks } from "../core/mp4.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -1665,4 +1666,192 @@ test("a standalone audio-rendition playlist resolves as audio (saved as .m4a)", 
   assert.equal(plan.kind, "audio");
   assert.equal(plan.format, "mp4");
   assert.equal(mod.outputExt(plan.format, plan.kind), "m4a");
+});
+
+import { pickOverlayRow, resolveOverlayHls } from "../core/overlay-target.mjs";
+
+const overlayRow = (path, discoveredAt = 0) => ({ url: `https://example.org/${path}`, kind: KIND.HLS, discoveredAt });
+test("overlay prefers an uninspected ancestor over a newer HLS child", () => {
+  const parent = overlayRow("master.m3u8");
+  const child = overlayRow("low/index.m3u8", 42);
+  assert.equal(pickOverlayRow([child, parent], new Set()), parent);
+});
+
+test("overlay resolves both playing video and split audio to the master's best variant", async () => {
+  const parent = overlayRow("master.m3u8");
+  const parsed = parsePlaylist(`#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="main",DEFAULT=YES,URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=120000,AUDIO="a"
+low/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=600000,AUDIO="a"
+high/index.m3u8`, parent.url);
+  const info = { ...parsed, ok: true, best: pickBestVariant(parsed.variants), isLive: true };
+  for (const child of [overlayRow("low/index.m3u8"), overlayRow("audio.m3u8")]) {
+    const result = await resolveOverlayHls(child, [parent, child], new Set(), async url =>
+      url === parent.url ? info : { ok: true, type: "media" });
+    assert.equal(result.item, parent);
+    assert.equal(result.variant.uri, overlayRow("high/index.m3u8").url);
+    assert.equal(result.variant.audioGroup, "a");
+    assert.equal(result.live, true);
+  }
+});
+
+test("overlay does not switch to another post's master on proximity or failed inspection", async () => {
+  const child = overlayRow("v.m3u8?id=1");
+  const other = overlayRow("master.m3u8");
+  const result = await resolveOverlayHls(child, [other], new Set([other.url]), async url => {
+    if (url === child.url) throw new Error("timeout");
+    return { ok: true, type: "master", variants: [{ uri: overlayRow("v.m3u8?id=2").url }] };
+  });
+  assert.deepEqual(result, { item: child, live: false, variant: null });
+});
+
+test('X timestamped fragments select only their own master, even with another post in view', async () => {
+  const tabId = 7321, sender = {tab:{id:tabId},frameId:0};
+  const root = 'https://video.twimg.com/amplify_video/1234567890123456789';
+  const master = root+'/pl/qwerty.m3u8?tag=29';
+  const piece = root+'/vid/avc1/2000/4000/1178x720/abc_xyz.m4s?tag=29';
+  const direct = root+'/vid/avc1/1178x720/whole.mp4';
+  for (const url of [piece,root+'/aud/mp4a/0/0/128000/abc.mp4',root+'/vid/avc1/0/0/440x270/xyz.mp4',direct,master,master.replace('789','780')]) {
+    await bgMessage({type:'DETECTED',url,contentType:url.includes('m3u8')?'application/vnd.apple.mpegurl':'video/mp4'},sender);
+  }
+  const urls = (await scanIn(tabId)).items.map(i=>i.url);
+  assert.ok(urls.includes(direct));
+  assert.equal(urls.filter(u=>/\/(vid|aud)\/\w+\/\d+\/\d+\//.test(u)).length,0);
+  for (const src of [piece,'blob:https://x.com/synthetic']) {
+    const r = await bgMessage({type:'OVERLAY_DOWNLOAD',src,recent:[piece]},sender);
+    assert.equal((await jobsIn())[r.jobId]?.url,master);
+  }
+  const stale = await bgMessage({type:'START_JOB',tabId,item:{url:piece,kind:'direct'}},sender);
+  assert.equal(stale.job?.url,master);
+  const missing = await bgMessage({type:'START_JOB',tabId,item:{url:piece.replace('1234','8888'),kind:'direct'}},sender);
+  assert.equal(missing.ok,false);
+});
+
+test('X timeline: clicked poster beats neighbouring preload and opaque fragments', async () => {
+  const sender = {tab:{id:7322},frameId:0};
+  const id = '1234567890123456789';
+  const root = `https://video.twimg.com/ext_tw_video/${id}`;
+  const master = root+'/pl/master.m3u8';
+  const neighbour = master.replace(id,'2234567890123456789');
+  const piece = root+'/vid/avc1/720x480/opaque.m4s?tag=1';
+  const click = {type:'OVERLAY_DOWNLOAD',pageUrl:'https://x.com/home',src:'blob:https://x.com/feed',
+    poster:`https://pbs.twimg.com/ext_tw_video_thumb/${id}/pu/img/x.jpg`,blobKey:id};
+  for (const url of [master,neighbour,piece]) {
+    await bgMessage({type:'DETECTED',url,contentType:url.includes('m3u8')?'application/vnd.apple.mpegurl':'video/mp4'},sender);
+  }
+  for (const recent of [[piece,neighbour],[neighbour,master],[]]) {
+    const r = await bgMessage({...click,recent},sender);
+    assert.equal((await jobsIn())[r.jobId]?.url,master);
+  }
+  const missing = await bgMessage({...click,poster:click.poster.replace(id,'3234567890123456789'),blobKey:'3234567890123456789',recent:[neighbour]},sender);
+  assert.equal(missing.ok,false);
+  for (const recent of [[neighbour,master],[neighbour]]) {
+    const ambiguous = await bgMessage({...click,poster:'',blobKey:'el-abc',recent},sender);
+    assert.equal(ambiguous.ok,false);
+  }
+});
+
+// --- Dedicated YouTube system ------------------------------------------------
+import { YT_WATCH, youtubeId, extractPlayerResponse, youtubePlayerRequest, youtubeSummary, youtubeChoices, pickYoutubeTracks, youtubeVariantUri, parseYoutubeVariantUri } from "../core/youtube.mjs";
+
+const ytMeta = {
+  playabilityStatus: { status: "OK" },
+  videoDetails: { videoId: "yYb6E49spEA", title: "رادار پیامکی", lengthSeconds: "618" },
+  streamingData: { adaptiveFormats: [
+    { itag: 137, mimeType: 'video/mp4; codecs="avc1.640028"', width: 1920, height: 1080, fps: 30, bitrate: 2300000, contentLength: "19732580", url: "https://rr2---sn.googlevideo.com/videoplayback?itag=137&sig=abc" },
+    { itag: 136, mimeType: 'video/mp4; codecs="avc1.4D401F"', width: 1280, height: 720, fps: 30, bitrate: 980847, contentLength: "7598880", url: "https://rr2---sn.googlevideo.com/videoplayback?itag=136&sig=abc" },
+    { itag: 248, mimeType: 'video/webm; codecs="vp9"', width: 1920, height: 1080, bitrate: 2500000, contentLength: "25430698", url: "https://rr2---sn.googlevideo.com/videoplayback?itag=248" },
+    { itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 130784, contentLength: "10009151", url: "https://rr2---sn.googlevideo.com/videoplayback?itag=140&sig=abc" },
+    { itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 130794, contentLength: "10009151", xtags: "drc", url: "https://rr2---sn.googlevideo.com/videoplayback?itag=140&xtags=drc" },
+    { itag: 251, mimeType: 'audio/webm; codecs="opus"', bitrate: 127707, contentLength: "9310716", url: "https://rr2---sn.googlevideo.com/videoplayback?itag=251" },
+    { itag: 999, mimeType: 'video/mp4; codecs="avc1.4D401F"', height: 720, contentLength: "0", signatureCipher: "s=foo&url=https://rr2---sn.googlevideo.com/videoplayback" },
+    { itag: 998, mimeType: 'video/mp4; codecs="avc1.4D401F"', height: 480, contentLength: "0", type: "FORMAT_STREAM_TYPE_OTF", url: "https://rr2---sn.googlevideo.com/videoplayback" },
+  ] },
+};
+
+test("YouTube: watch URL + shorts + embed identify one video; hostile hosts are rejected", () => {
+  for (const u of [
+    "https://www.youtube.com/watch?v=yYb6E49spEA",
+    "https://m.youtube.com/watch?v=yYb6E49spEA&t=5s",
+    "https://youtu.be/yYb6E49spEA",
+    "https://www.youtube.com/shorts/yYb6E49spEA",
+    "https://www.youtube.com/embed/yYb6E49spEA",
+    "https://www.youtube.com/live/yYb6E49spEA?si=x",
+  ]) {
+    assert.equal(youtubeId(u), "yYb6E49spEA", u);
+    assert.ok(YT_WATCH.test(u), u);
+  }
+  for (const u of [
+    "https://www.youtube.com/watch?v=bad",
+    "https://www.youtube.com/playlist?list=PLx",
+    "https://evil.test/watch?v=yYb6E49spEA",
+    "https://www.youtube.com.evil.test/watch?v=yYb6E49spEA",
+    "https://youtube.com/redirect?q=https://evil.test/watch?v=yYb6E49spEA",
+  ]) assert.equal(youtubeId(u), "", u);
+});
+
+test("YouTube: HTML player response extraction survives braces and quotes inside strings", () => {
+  const p = { videoId: "yYb6E49spEA", playabilityStatus: { status: "OK" }, streamingData: { adaptiveFormats: ytMeta.streamingData.adaptiveFormats }, note: 'a } "quote"' };
+  const html = `<script>var ytInitialPlayerResponse = ${JSON.stringify(p)}; var meta = 1;</script><script>var x = {};</script>`;
+  const got = extractPlayerResponse(html);
+  assert.equal(got.played, undefined);
+  assert.equal(got.streamingData.adaptiveFormats.length, ytMeta.streamingData.adaptiveFormats.length);
+  assert.equal(got.note, 'a } "quote"');
+  assert.equal(extractPlayerResponse("no player"), null);
+  assert.equal(extractPlayerResponse("<script>ytInitialPlayerResponse = {broken;</script>"), null);
+});
+
+test("YouTube: selects only direct H.264/AAC, excludes cipher/OTF and prefers highest audio", () => {
+  const s = youtubeSummary(ytMeta);
+  assert.equal(s.ok, true);
+  assert.deepEqual(s.video.map(v => v.height), [1080, 720]);
+  assert.deepEqual(s.audio.map(a => a.mime), ['audio/mp4; codecs="mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"']);
+    assert.equal(s.audio[0].bitrate, 130784, "normal AAC is preferred over DRC"); assert.equal(s.audio.length, 2);
+  const picked = pickYoutubeTracks(ytMeta, { height: 720, itag: 136 });
+  assert.equal(picked.video.itag, 136); assert.equal(picked.audio.itag, 140); assert.equal(picked.audio.bitrate, 130784);
+  assert.equal(picked.height, 720);
+  assert.equal(parseYoutubeVariantUri(youtubeVariantUri(136, 720)).height, 720);
+  assert.throws(() => pickYoutubeTracks(ytMeta, { height: 4320, itag: 1 }), /کیفیت/);
+  const noAudio = youtubeSummary({ ...ytMeta, streamingData: { adaptiveFormats: [ytMeta.streamingData.adaptiveFormats[0]] } });
+  assert.equal(noAudio.ok, false);
+  assert.equal(youtubeSummary({ playabilityStatus: { status: "LOGIN_REQUIRED", reason: "Sign in" } }).ok, false);
+  assert.deepEqual(youtubeChoices(ytMeta).filter(f => f.kind === "video").map(f => f.itag), [137, 136]);
+  assert.equal(youtubePlayerRequest("yYb6E49spEA", "visitor").context.client.visitorData, "visitor");
+  // no signed URL may leak into the summary stored in scan rows
+  assert.equal(JSON.stringify(s).includes("sig=abc"), false);
+  assert.equal(JSON.stringify(s).includes("googlevideo"), false);
+});
+
+test("YouTube: ranged downloader verifies ranges, retries and produces merged playable MP4", async () => {
+  const { runYoutubeTracks, fetchRanged } = await import("../core/youtube-job.mjs");
+  assert.equal(typeof runYoutubeTracks, "function");
+  const fs = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  if (fs.existsSync("/tmp/yt-a-full.m4a") && fs.existsSync("/tmp/yt-v-full.mp4")) {
+    const v = fs.readFileSync("/tmp/yt-v-full.mp4"), a = fs.readFileSync("/tmp/yt-a-full.m4a");
+    const calls = [];
+    const fake = async (url, opts) => {
+      calls.push({ url, range: opts.headers.Range });
+      const m = /bytes=(\d+)-(\d+)/.exec(opts.headers.Range);
+      const start = +m[1], end = +m[2];
+      if (calls.length === 2) return { status: 503, headers: new Headers() };
+      const src = url.includes("audio") ? a : v;
+      return { status: 206, headers: new Headers({ "content-range": `bytes ${start}-${end}/${src.length}` }), arrayBuffer: async () => src.subarray(start, end + 1) };
+    };
+    let progress = 0;
+    const merged = await runYoutubeTracks("https://test.test/video", "https://test.test/audio", { video: v.length, audio: a.length }, { fetchImpl: fake, chunk: 30 * 1024 * 1024, onProgress: n => { progress = n; } });
+    assert.ok(progress === v.length + a.length);
+    const tracks = parseTracks(merged);
+    assert.equal(tracks.video.width, 1920); assert.equal(tracks.video.height, 1080);
+    assert.equal(tracks.audio.codec, "mp4a"); assert.equal(tracks.audio.channels, 2);
+    const out = "/tmp/magpie-yt-test-merged.mp4"; fs.writeFileSync(out, merged);
+    const probe = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height", "-of", "json", out]).toString());
+    const err = execFileSync("ffmpeg", ["-v", "error", "-i", out, "-f", "null", "-"], { stdio: ["pipe", "pipe", "pipe"] }).toString();
+    assert.equal(err.trim(), "");
+    assert.equal(probe.streams.filter(s => s.codec_type === "video" && s.codec_name === "h264").length, 1);
+    assert.equal(probe.streams.filter(s => s.codec_type === "audio" && s.codec_name === "aac").length, 1);
+    await fetchRanged("https://test.test/x", 0, { fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => new Uint8Array(40), headers: new Headers() }) });
+    await assert.rejects(() => fetchRanged("https://test.test/x", 50, { fetchImpl: async () => ({ status: 206, headers: new Headers({ "content-range": "bytes 0-50/50" }), arrayBuffer: async () => new Uint8Array(10) }) }), e => e.code === "RANGE_MISMATCH");
+  }
 });

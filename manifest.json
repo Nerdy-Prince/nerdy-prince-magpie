@@ -2,10 +2,10 @@
   "manifest_version": 3,
   "name": "Magpie — Video & Stream Grabber",
   "short_name": "Magpie",
-  "version": "3.8.4",
+  "version": "3.9.0",
   "author": "Nerdy Prince (https://github.com/Nerdy-Prince)",
   "homepage_url": "https://github.com/Nerdy-Prince/nerdy-prince-magpie",
-  "description": "Magpie collects the videos on any page — direct files, HLS (incl. AES-128) and static DASH — with a live side-panel preview, resumable verified downloads, and live HLS recording.",
+  "description": "Preview, download and record videos — direct, HLS, DASH and YouTube — in a side panel.",
   "minimum_chrome_version": "116",
 
   "permissions": [

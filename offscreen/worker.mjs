@@ -28,6 +28,8 @@ import { makeFilename } from "../core/name.mjs";
 import { convertTsToMp4, isMpegTs } from "../core/ts.mjs";
 import { remuxMp4ToPlain, isFragmentedMp4, parseTracks } from "../core/mp4.mjs";
 import { sniffContainer } from "../core/sniff.mjs";
+import { runYoutubeTracks } from "../core/youtube-job.mjs";
+
 
 const store = createOpfsStore("magpie");
 
@@ -184,6 +186,7 @@ async function runJob(job, signal) {
   if (kind === "hls") return runHlsJob(job, url, outName, signal);
   if (kind === "dash") return runDashJob(job, url, outName, signal);
   if (kind === "live") return runLiveJob(job, url, outName, signal);
+  if (kind === "youtube") return runYoutubeJob(job, outName, signal);
   return runDirectJob(job, url, outName, signal);
 }
 
@@ -363,6 +366,7 @@ async function runDashJob(job, url, outName, signal) {
  */
 async function runLiveJob(job, url, outName, signal) {
   const plan = await resolveHls(url, {
+    waitForLive: true,
     signal,
     variant: job.variant || null,
     onRetry: (attempt, delay, code) => progress(job.id, { note: `retry ${attempt} in ${delay}ms (${code})` }),
@@ -425,6 +429,7 @@ async function runLiveJob(job, url, outName, signal) {
     bytes: result.bytesWritten,
     recordedSec: secs,
     stopReason: result.stopReason || null,
+    sequenceGaps: result.sequenceGaps,
     note: `recorded ${secs}s (${result.segmentsDone} segments) — ${why}`,
   });
 
@@ -433,6 +438,44 @@ async function runLiveJob(job, url, outName, signal) {
     isRecording: true,
   });
   await finalize(job, outName, finalized.ext, finalized.bytes, signal);
+}
+
+// ---------------------------------------------------------------------------
+// YouTube: video and AAC are separate adaptive tracks; merge without re-encoding.
+// ---------------------------------------------------------------------------
+async function runYoutubeJob(job, outName, signal) {
+  const yt = job.youtube || {};
+  if (!yt.videoUrl || !yt.audioUrl) throw new JobError(ERROR.NETWORK, "نشانی‌های تازهٔ یوتیوب در دسترس نیست؛ دوباره تلاش کن.");
+  progress(job.id, {
+    state: STATE.DOWNLOADING,
+    variant: { uri: yt.itag ? `yt:${yt.height || 0}:${yt.itag}` : "", height: yt.height || 0, width: job.variant?.width || 0 },
+    duration: job.duration || 0,
+  });
+  const merged = await runYoutubeTracks(yt.videoUrl, yt.audioUrl, { video: yt.videoSize, audio: yt.audioSize }, {
+    signal,
+    onProgress: (received, total) => progress(job.id, { bytes: received, bytesTotal: total }),
+  });
+  progress(job.id, { state: STATE.VERIFYING, bytes: merged.byteLength });
+  // Require both tracks and a clean container before calling the file complete.
+  const tracks = parseTracks(merged);
+  if (!tracks.video || !tracks.audio) {
+    throw new JobError(ERROR.VERIFY_FAILED, "خروجی یوتیوب هر دو مسیر تصویر و صدا را ندارد.");
+  }
+  if (!tracks.video.height || !tracks.video.width) {
+    throw new JobError(ERROR.VERIFY_FAILED, "ابعاد تصویر خروجی یوتیوب معتبر نیست.");
+  }
+  if (yt.height && Math.round(tracks.video.height) !== Number(yt.height)) {
+    throw new JobError(ERROR.VERIFY_FAILED, `کیفیت خروجی (${tracks.video.height}p) با انتخاب (${yt.height}p) برابر نیست.`);
+  }
+  const h = await store.open(outName);
+  try {
+    if (typeof h.truncateTo === "function") await h.truncateTo(0);
+    else await h.truncate();
+    await h.append(merged);
+  } finally { await h.close().catch(() => {}); }
+  const verified = await verifyStoreFile("mp4", outName, merged.byteLength);
+  if (!verified.ok) throw new JobError(ERROR.VERIFY_FAILED, `سلامت خروجی یوتیوب تأیید نشد: ${verified.reasons.join("; ")}`);
+  await finalize(job, outName, "mp4", merged.byteLength, signal);
 }
 
 // ---------------------------------------------------------------------------

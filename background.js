@@ -14,9 +14,11 @@
 // and is no longer running becomes `interrupted` with a Resume button.
 // ---------------------------------------------------------------------------
 
+import { pickOverlayRow, resolveOverlayHls } from "./core/overlay-target.mjs";
 import { createJob, transition, canTransition, STATE, ERROR, isExpiredUrlError } from "./core/job.mjs";
 import { classify, KIND, MEDIA_EXT_PATTERN, HLS_EXTENSIONS, DASH_EXTENSIONS, DIRECT_EXTENSIONS, extOf, isAudioOnlyExt } from "./core/classify.mjs";
-import { isFragmentFilename } from "./core/sniff.mjs";
+import { isFragmentFilename, xAssetKey, xMediaKey } from "./core/sniff.mjs";
+import { YT_WATCH, youtubeId, youtubeIdFromHtml, extractPlayerResponse, visitorDataFromHtml, youtubePlayerRequest, youtubeSummary, youtubeChoices, youtubeVariantUri, pickYoutubeTracks } from "./core/youtube.mjs";
 import { isAudioRenditionUrl } from "./core/hls.mjs";
 import { sanitizeSubfolder } from "./core/name.mjs";
 import { evaluateMediaEndpoint, networkStatus, sanitizeExceptions } from "./core/network-policy.mjs";
@@ -384,7 +386,38 @@ async function addDetected(tabId, incoming) {
 }
 
 async function addDetectedLocked(tabId, incoming) {
+  if (xMediaKey(incoming?.url)) return null;
   const scan = await readScan(tabId);
+  // The YouTube system owns its row. Generic policy/sibling checks are for
+  // arbitrary media, not a watch URL; never create a second generic row.
+  if (incoming && (incoming.kind === "youtube" || incoming.youtube)) {
+    const id = incoming?.youtube?.id || youtubeId(incoming?.url || "");
+    if (!id) return null;
+    const yt = { ...(incoming.youtube || {}), id };
+    const existing = scan.items.find(i => i.youtube && i.youtube.id === id);
+    const base = existing || {
+      id: `yt_${id}`, tabId, frameId: incoming.frameId ?? 0,
+      pageUrl: incoming.pageUrl || scan.pageUrl || "", url: `https://www.youtube.com/watch?v=${id}`,
+      normalized: `youtube:${id}`, kind: "youtube", title: incoming.title || "YouTube",
+      variants: [], duration: 0, drm: null, status: "ready", note: "",
+      poster: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`, sources: ["youtube"],
+      discoveredAt: Date.now(),
+    };
+    const next = {
+      ...base, ...incoming, id: base.id, url: `https://www.youtube.com/watch?v=${id}`,
+      normalized: `youtube:${id}`, kind: "youtube", youtube: yt,
+      title: incoming.title || base.title || "YouTube", duration: incoming.duration || base.duration || 0,
+      poster: incoming.poster || base.poster || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      status: yt.status === "unsupported" ? "unsupported" : "ready",
+      note: yt.status === "unsupported" ? (yt.error || (incoming.note || "")) : "",
+      discoveredAt: base.discoveredAt || Date.now(),
+    };
+    if (existing) Object.assign(existing, next);
+    else scan.items.push(next);
+    if (incoming.pageUrl) scan.pageUrl = incoming.pageUrl;
+    await writeScan(tabId, scan);
+    return existing || next;
+  }
   if (incoming && incoming.url && !incoming.isBlob) {
     const settings = await getSettings();
     const verdict = evaluateMediaEndpoint(incoming.url, {
@@ -492,6 +525,10 @@ async function addDetectedLocked(tabId, incoming) {
   const normalized = normalizeUrl(incoming.url);
   if (!normalized) return null;
 
+  const failures = earlyFailures.get(tabId);
+  const failure = failures?.get(incoming.url);
+  if (incoming.source === "network") failures?.delete(incoming.url);
+  const unavailable = incoming.source !== "network" && failure && failure.until > Date.now();
   const existing = scan.items.find((i) => i.normalized === normalized);
   if (existing) {
     let touched = false;
@@ -538,8 +575,8 @@ async function addDetectedLocked(tabId, incoming) {
         touched = true;
       }
     }
-    // Observing it alive again clears a previous "gone" verdict.
-    if (existing.status === "gone") {
+    // A repeated DOM scan is not a successful request.
+    if (existing.status === "gone" && incoming.source === "network") {
       existing.status = "ready";
       existing.note = "";
       touched = true;
@@ -567,8 +604,8 @@ async function addDetectedLocked(tabId, incoming) {
     variants: [],
     duration: incoming.duration || 0,
     drm: incoming.drm || null,
-    status: "ready",
-    note: "",
+    status: unavailable ? "gone" : "ready",
+    note: unavailable ? failure.reason : "",
     poster: incoming.poster || "",
     // The page's own id for this media, taken from the URL it fetched. It is
     // what lets this row claim the right blob placeholder (and therefore the
@@ -952,11 +989,19 @@ async function noteStreamAlive(tabId, segmentUrl) {
   });
 }
 
-/** Mark every item whose URL matches `url` (or is a segment of it) as gone. */
+// A 404 can arrive before the DOM scanner creates the row. Never manufacture
+// rows from failed requests; keep only a short, tab-local pending verdict.
+const earlyFailures = new Map();
 async function markUnavailable(tabId, url, reason) {
   return withScanLock(tabId, async () => {
     const scan = await readScan(tabId);
     const normalized = normalizeUrl(url);
+    if (reason === "HTTP 404" || reason === "HTTP 410") {
+      const failures = earlyFailures.get(tabId) || new Map();
+      earlyFailures.set(tabId, failures);
+      failures.set(url, { reason, until: Date.now() + 30000 });
+      if (failures.size > 64) failures.delete(failures.keys().next().value);
+    }
     let touched = false;
     for (const item of scan.items) {
       if (item.status === "gone") continue;
@@ -1140,14 +1185,17 @@ async function addRefererRule(job) {
 
 async function removeRefererRule(jobId) {
   const key = DNR_PREFIX + jobId;
-  const { [key]: ruleId } = await chrome.storage.session.get(key);
-  if (ruleId == null) return;
-  try {
-    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
-  } catch {
-    /* already gone */
+  const extra = key + ":audio";
+  const got = await chrome.storage.session.get([key, extra]);
+  const ids = [got[key], got[extra]].filter((id) => id != null);
+  if (ids.length) {
+    try {
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ids });
+    } catch {
+      /* already gone */
+    }
   }
-  await chrome.storage.session.remove(key).catch(() => {});
+  await chrome.storage.session.remove([key, extra]).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,7 +1218,268 @@ function liveRefusal(item) {
   return "این مورد پخش زنده نیست؛ ضبط زنده فقط برای جریان زندهٔ HLS ممکن است.";
 }
 
-async function startJob({ tabId, item, variant, mode }) {
+function xMaster(items, key) {
+  const matches = items.filter(i => i.kind === KIND.HLS && i.status !== "gone" && !i.placeholder && xMediaKey(i.url, true) === key);
+  return matches.length === 1 ? matches[0] : null;
+}
+const missingMaster = "فهرست اصلی این ویدیوی X پیدا نشد؛ صفحه را تازه کن، ویدیو را پخش کن و دوباره امتحان کن.";
+
+// ---------------------------------------------------------------------------
+// YouTube: a separate detection and stream-selection system.
+// The content script supplies the public page response; the player response
+// is fetched on demand with the public visitor context. Only summaries stay in
+// storage. Signed media URLs live in memory and are fetched by the worker at
+// job start, so expiry never leaves stale credentials in an item or a job.
+// ---------------------------------------------------------------------------
+const YT_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const ytCache = new Map(); // videoId -> { meta, visitor, at, expiresAt, summary }
+const ytPending = new Map();
+const YT_TTL_MS = 15 * 60 * 1000;
+
+function ytItemOf(scan, id) {
+  return (scan.items || []).find(i => i && i.youtube && i.youtube.id === id && !i.placeholder) || null;
+}
+
+/** Store only non-secret metadata. The player response can be MBs in memory. */
+function ytPublicItem(id, summary, pageUrl = "") {
+  return {
+    url: `https://www.youtube.com/watch?v=${id}`,
+    normalized: `youtube:${id}`,
+    kind: "youtube",
+    id: `yt_${id}`,
+    title: summary.title || "YouTube",
+    mime: "video/mp4",
+    duration: summary.duration || 0,
+    videos: summary.video || [],
+    audios: summary.audio || [],
+    youtube: { id, status: summary.ok ? "ready" : "unsupported", error: summary.error || "", poster: `https://i.ytimg.com/vi/${id}/hqdefault.jpg` },
+    sources: ["youtube"],
+    status: summary.ok ? "ready" : "unsupported",
+    note: summary.ok ? "" : summary.error,
+    discoveredAt: Date.now(),
+  };
+}
+
+async function ytFetchPlayer(id, visitorData = "", tabId = -1) {
+  // YouTube refuses the player POST when Origin is chrome-extension://. Ask
+  // the YouTube content script to make that same public request in the page's
+  // own origin, anonymously (credentials: omit). No login or bot check bypass.
+  if (tabId != null && tabId >= 0) {
+    try {
+      const reply = await Promise.race([
+        chrome.tabs.sendMessage(tabId, { type: "YT_FETCH_PLAYER", id, visitor: visitorData }, { frameId: 0 }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 18000)),
+      ]);
+      if (reply?.ok && reply.meta) return reply.meta;
+      if (reply?.status === 403) {
+        // Cached visitor could have expired; ask the page again without it so
+        // the content script gets a fresh public visitor context.
+        const retry = await Promise.race([
+          chrome.tabs.sendMessage(tabId, { type: "YT_FETCH_PLAYER", id, visitor: "" }, { frameId: 0 }),
+          new Promise((resolve) => setTimeout(() => resolve(null), 18000)),
+        ]);
+        if (retry?.ok && retry.meta) return retry.meta;
+        if (retry?.error) throw new Error(retry.error);
+      }
+      if (reply && reply.error) throw new Error(reply.error);
+    } catch (e) {
+      // An explicit HTTP refusal from the page is authoritative; only a
+      // missing receiver/navigation race may fall through.
+      if (String((e && e.message) || e).includes("YouTube player HTTP 403")) throw e;
+    }
+  }
+  // Extension-origin fallback for environments where the standard public JSON
+  // request is accepted (e.g. some Chrome builds or non-extension callers).
+  const res = await fetch(YT_PLAYER_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
+    body: JSON.stringify(youtubePlayerRequest(id, visitorData)),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`YouTube player HTTP ${res.status}`);
+  return res.json();
+}
+
+async function ytResolve(id, { visitor = "", embedded = null, pageUrl = "", tabId = -1 } = {}) {
+  if (!id) return { ok: false, error: "شناسهٔ ویدیوی یوتیوب پیدا نشد." };
+  const cached = ytCache.get(id);
+  if (cached && cached.summary?.ok && cached.visitor === visitor && Date.now() - cached.at < YT_TTL_MS) return cached;
+  if (embedded && embedded.streamingData && (embedded.streamingData.formats || embedded.streamingData.adaptiveFormats)) {
+    const summary = youtubeSummary(embedded);
+    if (summary.ok) {
+      const entry = { meta: embedded, visitor, at: Date.now(), expiresAt: Date.now() + 20 * 60 * 1000, summary };
+      ytCache.set(id, entry); ytPending.delete(id); return entry;
+    }
+  }
+  if (ytPending.has(id)) return ytPending.get(id);
+  const task = (async () => {
+    try {
+      let meta = null, summary = { ok: false, error: "" };
+      try {
+        meta = await ytFetchPlayer(id, visitor, tabId);
+        summary = youtubeSummary(meta);
+      } catch (e) {
+        summary = { ok: false, error: (e && e.message) || String(e) };
+        // If the content script got a definitive HTTP answer, do not replace
+        // it with an extension-origin retry (YouTube always 403s extension
+        // origins). The content script itself retries once with fresh visitor.
+        if (tabId != null && tabId >= 0) {
+          return { error: summary.error, summary };
+        }
+      }
+      // Without a page receiver (e.g. direct API caller), try a public visitor
+      // context once. Never reads cookies or login.
+      if (!summary.ok) {
+        let freshVisitor = "";
+        try {
+          const res = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(20000), credentials: "omit" });
+          if (res.ok) freshVisitor = visitorDataFromHtml(await res.text());
+        } catch { /* first error explains */ }
+        if (freshVisitor) {
+          meta = await ytFetchPlayer(id, freshVisitor, -1);
+          summary = youtubeSummary(meta);
+          visitor = freshVisitor;
+        }
+      }
+      const entry = { meta, visitor, at: Date.now(), expiresAt: Date.now() + 20 * 60 * 1000, summary };
+      if (summary?.ok) ytCache.set(id, entry);
+      else ytCache.delete(id);
+      return entry;
+    } catch (e) {
+      return { error: (e && e.message) || String(e), summary: { ok: false, error: (e && e.message) || String(e) } };
+    } finally { ytPending.delete(id); }
+  })();
+  ytPending.set(id, task);
+  return task;
+}
+
+/** Fetch current metadata for preview listing and job start. No cookies. */
+async function ytPlayerForJob(id, visitor = "", tabId = -1) {
+  const cached = ytCache.get(id);
+  if (cached && cached.meta && (!visitor || cached.visitor === visitor) && Date.now() < cached.expiresAt - 60 * 1000) return cached;
+  const fresh = await ytResolve(id, { visitor, tabId });
+  if (!fresh || !fresh.meta) throw new Error(fresh?.error || fresh?.summary?.error || "دریافت اطلاعات ویدیوی یوتیوب ممکن نشد.");
+  if (!fresh.summary?.ok) throw new Error(fresh.summary?.error || "این ویدیوی یوتیوب قابل دانلود نیست.");
+  return fresh;
+}
+
+/** Called on YouTube watch pages by the content script. Idempotent per tab/id. */
+async function ytDetect(tabId, msg) {
+  const id = String(msg.id || youtubeId(msg.pageUrl || ""));
+  if (!id) return null;
+  const embedded = msg.player || extractPlayerResponse(msg.html) || null;
+  const visitor = str(msg.visitor);
+  let entry = ytCache.get(id);
+  if (!entry || entry.visitor !== visitor || Date.now() - entry.at >= YT_TTL_MS) {
+    // Store a ready row immediately if embedded data has a playable summary;
+    // otherwise put a resolving row and update it when the public player answer arrives.
+    const embeddedSummary = embedded?.streamingData?.formats?.length || embedded?.streamingData?.adaptiveFormats?.length ? youtubeSummary(embedded) : null;
+    const initial = embeddedSummary?.ok ? embeddedSummary : null;
+    const added = await addDetected(tabId, {
+      ...ytPublicItem(id, initial || { ok: true, title: msg.title || "YouTube", duration: msg.duration || 0, video: [], audio: [] }),
+      source: "youtube", pageUrl: msg.pageUrl || "", poster: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    });
+    if (added) {
+      entry = await ytResolve(id, { visitor, embedded, pageUrl: msg.pageUrl || "", tabId });
+    }
+  }
+  if (!entry) entry = await ytResolve(id, { visitor, embedded, pageUrl: msg.pageUrl || "", tabId });
+  if (msg.pageUrl) {
+    // Detection is tied to the page's own URL; never add stale rows to a tab
+    // that navigated to a different video in the meantime.
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab && tab.url && youtubeId(tab.url) !== id) return null;
+    } catch { return null; }
+  }
+  await addDetected(tabId, {
+    ...ytPublicItem(id, entry.summary || { ok: false, error: entry.error || "ویدیوی یوتیوب در دسترس نیست." }, msg.pageUrl || ""),
+    source: "youtube", pageUrl: msg.pageUrl || "",
+  });
+  return ytItemOf(await readScan(tabId), id);
+}
+
+// Clear the old YouTube rows when a tab navigates. On any other site they are stale.
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (info.status !== "loading" || !tab) return;
+  const id = youtubeId(tab.url || "");
+  await withScanLock(tabId, async () => {
+    const scan = await readScan(tabId);
+    const kept = (scan.items || []).filter(i => !i.youtube || (id && i.youtube.id === id));
+    if (kept.length !== (scan.items || []).length) {
+      scan.items = kept;
+      await writeScan(tabId, scan);
+    }
+  });
+});
+
+
+async function startYoutubeJob({ tabId, item, variant, fresh }) {
+  const id = item.youtube?.id || youtubeId(item.url);
+  if (!id) return { ok: false, error: "شناسهٔ ویدیوی یوتیوب پیدا نشد." };
+  if (!/^https:\/\/www\.youtube\.com\/watch\?v=[\w-]{11}$/.test(String(item.url || ""))) return { ok: false, error: "این نشانی یوتیوب پشتیبانی نمی‌شود." };
+  const summary = fresh.summary;
+  if (!summary?.ok) return { ok: false, error: summary?.error || "این ویدیوی یوتیوب قابل دانلود نیست." };
+  const chosen = variant && variant.height ? { height: Number(variant.height), itag: Number(variant.itag) || null } : null;
+  const has = chosen ? summary.video.some(v => v.height === chosen.height && (!chosen.itag || Number(v.itag) === chosen.itag)) : true;
+  if (!has) return { ok: false, error: "کیفیت انتخاب‌شده در فهرست این ویدیو نیست؛ پنل را تازه کن." };
+  let tracks;
+  try { tracks = pickYoutubeTracks(fresh.meta, chosen); }
+  catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+  if (!tracks.video.url || !tracks.audio.url) return { ok: false, error: "نشانی مستقیم این ویدیو در پاسخ یوتیوب نبود؛ دوباره تلاش کن." };
+  const settings = await getSettings();
+  const job = createJob({ itemId: item.id || `yt_${id}`, tabId, pageUrl: item.pageUrl || fresh.meta?.microformat?.playerMicroformatRenderer?.webpage_url || item.url, url: item.url, kind: "youtube", title: summary.title, variant: { height: tracks.height, itag: Number(tracks.video.itag), uri: youtubeVariantUri(tracks.video.itag, tracks.height), width: Number(tracks.video.width) || 0, mime: "video/mp4" } });
+  job.youtube = { id, mode: "adaptive", visitor: fresh.visitor, height: tracks.height, itag: Number(tracks.video.itag), videoSize: Number(tracks.video.contentLength) || 0, audioSize: Number(tracks.audio.contentLength) || 0 };
+  job.concurrency = settings.concurrency;
+  // Signed URLs stay in memory only; a retry asks for fresh public metadata.
+  await saveJob(job);
+  broadcast({ type: "JOB_UPDATED", job });
+  // googlevideo is a separate host and can reject an extension Origin with
+  // 403; attach YouTube's own Referer/Origin for this job's media domains.
+  await addRefererRule({ ...job, pageUrl: "https://www.youtube.com/", url: tracks.video.url }).catch(() => null);
+  let audioRule = null;
+  try {
+    const { hostname: vh } = new URL(tracks.video.url);
+    const { hostname: ah } = new URL(tracks.audio.url);
+    if (ah !== vh) {
+      audioRule = await claimRuleId();
+      await chrome.declarativeNetRequest.updateSessionRules({ addRules: [{
+        id: audioRule, priority: 1,
+        action: { type: "modifyHeaders", requestHeaders: [
+          { header: "Referer", operation: "set", value: "https://www.youtube.com/" },
+          { header: "Origin", operation: "set", value: "https://www.youtube.com" },
+        ] },
+        condition: { requestDomains: [ah], resourceTypes: ["xmlhttprequest", "media", "other"] },
+      }] }).catch(() => {});
+      if (audioRule) await chrome.storage.session.set({ [DNR_PREFIX + job.id + ":audio"]: audioRule }).catch(() => {});
+    }
+  } catch { /* one rule already covers most requests */ }
+  const toSend = { ...job, youtube: { ...job.youtube, videoUrl: tracks.video.url, audioUrl: tracks.audio.url } };
+  const reply = await startOffscreenJob(toSend);
+  if (reply && reply.ok === false) {
+    await failStart(job.id, { code: ERROR.NETWORK, message: reply.reason || "the downloader refused the job" }, reply.reason || "the downloader refused the job");
+  }
+  return (await listJobs())[job.id] || job;
+}
+
+async function startJob({ tabId, item, variant, mode, overlayResolved = false }) {
+  // YouTube downloads both tracks through the dedicated public-metadata path.
+  if (item && (item.kind === "youtube" || item.youtube)) {
+    const id = item.youtube?.id || youtubeId(item.url);
+    if (!id) return { ok: false, error: "شناسهٔ ویدیوی یوتیوب پیدا نشد." };
+    let entry = ytCache.get(id);
+    if (!entry || !entry.summary?.ok || !entry.meta) {
+      try { entry = await ytPlayerForJob(id, "", tabId); }
+      catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+    }
+    return await startYoutubeJob({ tabId, item, variant, fresh: entry });
+  }
+  const piece = xMediaKey(item?.url);
+  if (piece) {
+    item = xMaster((await readScan(tabId)).items, piece);
+    if (!item) return { ok: false, error: missingMaster };
+    variant = null;
+  }
   const settings = await getSettings();
   if (item && item.url) {
     const verdict = evaluateMediaEndpoint(item.url, {
@@ -1187,7 +1496,7 @@ async function startJob({ tabId, item, variant, mode }) {
   // A panel click on a row that is really an audio rendition (or an element
   // that exposed one before the scan retired it) must never start an audio-only
   // job when the full video playlist is in the same tab: switch to its parent.
-  if (item && item.url && (item.audioRendition || isAudioRenditionUrl(item.url)) && tabId != null && tabId >= 0) {
+  if (!overlayResolved && item && item.url && (item.audioRendition || isAudioRenditionUrl(item.url)) && tabId != null && tabId >= 0) {
     try {
       const scan = await readScan(tabId);
       const parent = findVideoParentItem(scan.items || [], item.url);
@@ -1236,7 +1545,7 @@ async function startJob({ tabId, item, variant, mode }) {
   // used to be added only when an expired URL was rescued after a 403 — so a
   // fresh download on a Referer-guarded host started without headers, failed,
   // and paid a full re-detect round trip first. Arm it up front.
-  if (job.url && job.pageUrl) {
+  if (job.url && job.pageUrl && job.kind !== "youtube") {
     await addRefererRule(job).catch(() => null);
   }
 
@@ -1401,7 +1710,7 @@ function usableTargetRow(i) {
   // of a video, never a downloadable target. Downloading one produces a file
   // with no moov (VERIFY_FAILED: no moov box). Suppress it when its filename
   // says fragment/init/segment/chunk, or a playlist exists in its folder.
-  if (i.fragment || isFragmentFilename(i.url)) return false;
+  if (i.fragment || xMediaKey(i.url) || isFragmentFilename(i.url)) return false;
   if ((SEGMENT_EXT.test(i.url) || SOFT_SEGMENT_EXT.test(i.url)) && scanFragmentSibling(i)) return false;
   return true;
 }
@@ -1473,6 +1782,11 @@ function rankBlobTargets(items, { msg, frameId, bindings, scan }) {
 
   const byUrl = (url) => {
     if (!url) return [];
+    const key = xMediaKey(url);
+    if (key) {
+      const master = xMaster(real, key);
+      return master ? [master] : [];
+    }
     const norm = normalizeUrl(url);
     return real.filter((i) => i.url === url || (norm && i.normalized === norm));
   };
@@ -1777,35 +2091,7 @@ function findVideoParentItem(items, audioUrl) {
 
 /** Best row within a matched group: master HLS first, then newest. */
 function pickBestOverlayRow(rows) {
-  if (!Array.isArray(rows) || !rows.length) return null;
-  const preferred = rows.filter((i) => i && !(i.audioRendition || isAudioRenditionUrl(i.url)));
-  if (preferred.length) rows = preferred;
-  const hls = rows.filter((i) => i && i.kind === KIND.HLS);
-  // A master playlist is recognisably above its child variants: its director
-  // is an ancestor of the child's. Prefer it even when LIST_VARIANTS has never
-  // been called for this URL (so masterishUrls does not know it yet).
-  const isMasterLike = (i) => {
-    if (masterishUrls.has(i.url)) return true;
-    if (i.kind !== KIND.HLS) return false;
-    const dir = segmentDir(i.url);
-    if (!dir) return false;
-    return !hls.some((j) => {
-      if (j === i) return false;
-      const d = segmentDir(j.url);
-      return d && d !== dir && d.startsWith(dir);
-    });
-  };
-  const rank = (i) => {
-    if (i.kind === KIND.HLS) return isMasterLike(i) ? 0 : 1;
-    if (i.kind === KIND.DASH) return 2;
-    if (i.kind === KIND.DIRECT) return 3;
-    return 4;
-  };
-  return [...rows].sort((a, b) => {
-    const d = rank(a) - rank(b);
-    if (d) return d;
-    return (b.discoveredAt || 0) - (a.discoveredAt || 0);
-  })[0];
+  return pickOverlayRow(rows, masterishUrls);
 }
 
 /**
@@ -1823,27 +2109,61 @@ async function overlayDownload(senderTab, msg, frameId) {
   const isBlob = !src || /^blob:/i.test(src) || /^data:/i.test(src);
   const handles = [msg.blobKey, msg.blobSrc, msg.elId].filter(Boolean);
 
+  async function launch(target) {
+    let selection = { item: target, live: false, variant: null };
+    if (target.kind === KIND.HLS) {
+      const scan = await readScan(tabId);
+      const candidates = markFragmentRows(scan.items || []).filter(usableTargetRow);
+      const settings = await getSettings();
+      const inspected = new Set();
+      selection = await resolveOverlayHls(target, candidates, masterishUrls, async (url) => {
+        const row = url === target.url ? target : candidates.find(i => i.url === url);
+        if (!evaluateMediaEndpoint(url, {
+          contentType: row.contentType || row.mime || "",
+          hasMediaExtension: TRACKED_EXT.test(url),
+          evidence: row.source === "overlay" ? "overlay" : "dom-media",
+          exceptions: settings.localExceptions || [],
+        }).allowed) return null;
+        let timer;
+        try {
+          const info = await Promise.race([
+            sendToOffscreen({ type: "OFFSCREEN_LIST_VARIANTS", url }),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(null), 3000); }),
+          ]);
+          if (info?.ok && info.type) inspected.add(url);
+          if (info?.ok && info.type === "master") masterishUrls.add(url);
+          return info;
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+      // On inspection failure retain the single matching media-ID fallback
+      // for demuxed audio. Never override a manifest that excluded the child.
+      if (selection.item === target && (target.audioRendition || isAudioRenditionUrl(target.url))) {
+        const matches = candidates.filter(i => sharedMediaId(target.url, i.url));
+        if (matches.length === 1 && !inspected.has(matches[0].url)) selection.item = matches[0];
+      }
+    }
+    const { item, live, variant } = selection;
+    bindElementHandles(tabId, frameId, msg, item.url);
+    await saveScanTarget(tabId, frameId, handles, item.url);
+    const job = await startJob({ tabId, item, variant, overlayResolved: true, mode: live ? "live" : "download" });
+    return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live };
+  }
+
   if (!isBlob) {
     const all = markFragmentRows((await readScan(tabId)).items || []);
+    const key = xMediaKey(src);
+    if (key) {
+      const master = xMaster(all, key);
+      return master ? launch(master) : { ok: false, error: missingMaster };
+    }
     const known = pickNonBlobTarget(all, [src, ...(Array.isArray(msg.sources) ? msg.sources : [])]);
     const audioKnown = !!(known && known.url && (known.audioRendition || isAudioRenditionUrl(known.url)));
     if (audioKnown) {
-      // The element points at an audio rendition: download the full video
-      // playlist in the same group instead of saving an audio-only file.
-      const parent = findVideoParentItem(all, known.url);
-      if (parent) {
-        bindElementHandles(tabId, frameId, msg, parent.url);
-        await saveScanTarget(tabId, frameId, handles, parent.url);
-        const job = await startJob({ tabId, item: parent, variant: null, mode: "download" });
-        return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
-      }
-      // No video parent exists: this really is an audio-only stream, so let
-      // the ordinary engine save it (resolveHls labels it audio -> .m4a).
+      // Inspect the actual rendition before switching to a parent playlist.
       if (!known.placeholder) {
-        bindElementHandles(tabId, frameId, msg, known.url);
-        await saveScanTarget(tabId, frameId, handles, known.url);
-        const job = await startJob({ tabId, item: known, variant: null, mode: "download" });
-        return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+        return launch(known);
       }
     }
     const fragmentSrc = !known && isFragmentFilename(src);
@@ -1856,19 +2176,13 @@ async function overlayDownload(senderTab, msg, frameId) {
       if (pool.length) {
         const best = pickBestOverlayRow(pool);
         if (best) {
-          bindElementHandles(tabId, frameId, msg, best.url);
-          await saveScanTarget(tabId, frameId, handles, best.url);
-          const job = await startJob({ tabId, item: best, variant: null, mode: "download" });
-          return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+          return launch(best);
         }
       }
       return { ok: false, error: "این نشانی یک قطعهٔ ویدیو است، نه فایل کامل؛ از پنل خودِ پلی‌لیست را دانلود کن" };
     }
     if (known && known.url && !known.placeholder) {
-      bindElementHandles(tabId, frameId, msg, known.url);
-      await saveScanTarget(tabId, frameId, handles, known.url);
-      const job = await startJob({ tabId, item: known, variant: null, mode: "download" });
-      return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+      return launch(known);
     }
     const item = await addDetected(tabId, {
       url: src,
@@ -1882,10 +2196,29 @@ async function overlayDownload(senderTab, msg, frameId) {
     });
     if (!item) return { ok: false, error: "نشانی قابل دانلودی پیدا نشد" };
     if (item.placeholder || !item.url) return { ok: false, error: "این ویدیو نشانی قابل دانلود ندارد" };
-    bindElementHandles(tabId, frameId, msg, item.url);
-    await saveScanTarget(tabId, frameId, handles, item.url);
-    const job = await startJob({ tabId, item, variant: null, mode: "download" });
-    return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live: false };
+    return launch(item);
+  }
+
+  // Resource Timing is page-wide: a neighbouring post can preload after the
+  // clicked player. Never let request order or a recycled element decide on X.
+  const posterKey = xAssetKey(msg.poster);
+  if (posterKey || /^(?:blob:)?https:\/\/(?:www\.)?(?:x|twitter)\.com\//i.test(msg.pageUrl || src)) {
+    const rows = (await readScan(tabId)).items || [];
+    const recent = Array.isArray(msg.recent) ? msg.recent : [];
+    const keys = new Set([...rows.map(i => i.url), ...recent].map(xAssetKey).filter(Boolean));
+    const id = /^\d{8,}$/.test(msg.blobKey) ? msg.blobKey : '';
+    const recentKeys = new Set(recent.map(xAssetKey).filter(Boolean));
+    // Without page context, retain the legacy single-fragment hint. On a
+    // known feed, even a lone recent request may be a neighbour's preload.
+    const pool = !msg.pageUrl && !id && recentKeys.size === 1 ? recentKeys : keys;
+    const possible = [...pool].filter(k => !id || k.endsWith(`/${id}`));
+    const key = posterKey || (possible.length === 1 && possible[0]);
+    if (key) {
+      const master = xMaster(rows, key);
+      if (master) return launch(master);
+      return { ok: false, error: missingMaster };
+    }
+    if (keys.size) return { ok: false, error: 'چند ویدیو در تایم‌لاین پیدا شد؛ پست موردنظر را باز کن و دوباره بزن.' };
   }
 
   const resolved = await resolveBlobTarget(tabId, frameId, msg);
@@ -1904,25 +2237,7 @@ async function overlayDownload(senderTab, msg, frameId) {
   const item = pickBestOverlayRow(usable.length ? usable : resolved.scoped);
   if (!item) return { ok: false, error: "این ویدیو نشانی قابل دانلود ندارد" };
 
-  // A live HLS stream can only be recorded, not snapshotted. The playlist's own
-  // "is it live?" answer is the only honest test, so it is asked for here
-  // rather than guessed from the URL.
-  let live = false;
-  if (item.kind === KIND.HLS) {
-    try {
-      const info = await Promise.race([
-        sendToOffscreen({ type: "OFFSCREEN_LIST_VARIANTS", url: item.url }),
-        new Promise((r) => setTimeout(() => r(null), 900)),
-      ]);
-      if (info && info.ok && info.isLive === true) live = true;
-    } catch {
-      /* fall through to a normal download */
-    }
-  }
-  bindElementHandles(tabId, frameId, msg, item.url);
-  await saveScanTarget(tabId, frameId, handles, item.url);
-  const job = await startJob({ tabId, item, variant: null, mode: live ? "live" : "download" });
-  return job && job.ok === false ? job : { ok: true, jobId: job && job.id, live };
+  return launch(item);
 }
 
 /**
@@ -2027,7 +2342,19 @@ async function captureClose(msg) {
  * an answer and is returned straight away.
  */
 async function startOffscreenJob(job) {
-  let reply = await sendToOffscreen({ type: "OFFSCREEN_START_JOB", job });
+  let payload = job;
+  if (job && job.kind === "youtube" && job.youtube?.id && !job.youtube.videoUrl) {
+    try {
+      const fresh = await ytPlayerForJob(job.youtube.id, job.youtube.visitor || "", job.tabId);
+      const tracks = pickYoutubeTracks(fresh.meta, job.youtube.height ? { height: job.youtube.height, itag: job.youtube.itag } : null);
+      payload = { ...job, youtube: { ...job.youtube, videoUrl: tracks.video.url, audioUrl: tracks.audio.url, videoSize: Number(tracks.video.contentLength) || 0, audioSize: Number(tracks.audio.contentLength) || 0, height: Number(tracks.video.height) || 0, videoItag: Number(tracks.video.itag) || 0, audioItag: Number(tracks.audio.itag) || 0 } };
+    } catch (e) {
+      const message = (e && e.message) || String(e);
+      await failStart(job.id, { code: ERROR.NETWORK, message }, message);
+      return { ok: false, reason: message };
+    }
+  }
+  let reply = await sendToOffscreen({ type: "OFFSCREEN_START_JOB", job: payload });
   for (const delay of [400, 800, 1600, 2400]) {
     if (!(reply && reply.ok === false && reply.reason === "already running")) break;
     await new Promise((r) => setTimeout(r, delay));
@@ -2066,6 +2393,20 @@ async function failStart(jobId, error, message) {
 async function resumeJob(jobId) {
   const job = (await listJobs())[jobId];
   if (!job) throw new Error("job not found");
+  if (job.kind === "youtube") {
+    // Re-resolve public metadata on every start/retry. Signed URLs are never
+    // stored or replayed. Keep the chosen quality.
+    const id = job.youtube && job.youtube.id;
+    if (!id) return { ok: false, error: "شناسهٔ ویدیوی یوتیوب پیدا نشد." };
+    const queued = await updateJob(jobId, (j) => applyState(j, STATE.QUEUED, { error: null, recoverAttempts: 0, recovering: false, note: "resuming..." }));
+    if (!queued || queued.state !== STATE.QUEUED) return { ok: false, error: "ادامهٔ این دانلود ممکن نیست." };
+    const started = await startOffscreenJob(queued);
+    if (started && started.ok === false) {
+      return { ok: false, error: started.reason || "شروع دوبارهٔ یوتیوب ممکن نشد." };
+    }
+    broadcast({ type: "JOB_UPDATED", jobId });
+    return (await listJobs())[jobId];
+  }
 
   // A live recording has no resumable state: its partial file is a growing
   // recording, not a set of completed segments. Resuming would restart the
@@ -2163,6 +2504,7 @@ function sameMediaIdentity(oldUrl, newUrl) {
 }
 
 async function refreshUrlForJob(job) {
+  if (job.kind === "youtube") return job;
   if (job.tabId == null || job.tabId < 0) return job;
   const settings = await getSettings();
   const oldVerdict = evaluateMediaEndpoint(job.url, { hasMediaExtension: true, evidence: "network-media", exceptions: settings.localExceptions || [] });
@@ -2492,6 +2834,7 @@ async function rescanTab(tabId) {
 
 // A new document in a tab invalidates the previous list.
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+  if (changeInfo.status === "loading") earlyFailures.delete(tabId);
   if (changeInfo.status === "complete") {
     // A navigation completed. If a fresh scan was written during this load
     // (content script reported DETECTED before `complete`), keep it; only clear
@@ -2517,6 +2860,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  earlyFailures.delete(tabId);
   recentPlaylists.delete(tabId);
   chrome.storage.session.remove(SCAN_PREFIX + tabId).catch(() => {});
 });
@@ -2614,9 +2958,11 @@ async function handleProgress(msg) {
     // for a VOD job, so a VOD job simply keeps its defaults.
     if (msg.live !== undefined) next.live = !!msg.live;
     if (typeof msg.recordedSec === "number") next.recordedSec = msg.recordedSec;
+    if (msg.sequenceGaps !== undefined) next.sequenceGaps = msg.sequenceGaps;
     if (msg.stopReason !== undefined) next.stopReason = msg.stopReason;
     if (msg.mergeSkipped !== undefined) next.mergeSkipped = msg.mergeSkipped;
     if (msg.mergeFailed !== undefined) next.mergeFailed = msg.mergeFailed;
+    if (msg.variant && msg.variant.height) next.variant = { ...(next.variant || {}), ...msg.variant };
 
     const p = { ...(next.progress || {}) };
     if (typeof msg.segmentsDone === "number") p.segmentsDone = msg.segmentsDone;
@@ -2674,6 +3020,7 @@ async function handleProgress(msg) {
  * (or by a refused start), so a spent rescue never keeps a row waiting.
  */
 function claimExpiredUrlRecovery(previous, next) {
+  if (next.kind === "youtube") return next;
   if (next.state !== STATE.FAILED || next.recovering) return next;
   if (!next.error || !isExpiredUrlError(next.error.code)) return next;
   if (previous.recoverAttempts) return next;
@@ -2775,6 +3122,62 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         () => reply({ ok: true }),
         () => reply({ ok: false })
       );
+      return true;
+    }
+
+    case "YT_DETECTED": {
+      const tabId = senderTab >= 0 ? senderTab : msg.tabId;
+      ytDetect(tabId, { ...msg, pageUrl: msg.pageUrl || (sender.tab && sender.tab.url) || "" }).then(
+        (item) => reply({ ok: !!item, item }),
+        (e) => reply({ ok: false, error: (e && e.message) || String(e) })
+      );
+      return true;
+    }
+
+    case "YT_GET_VARIANTS": {
+      (async () => {
+        const id = youtubeId(msg.url || "") || str(msg.id);
+        let entry = ytCache.get(id);
+        if (!entry || !entry.meta) entry = await ytResolve(id, { visitor: msg.visitor || ytCache.get(id)?.visitor || "", tabId: msg.tabId ?? senderTab });
+        if (!entry || !entry.summary?.ok) return { ok: false, error: entry?.summary?.error || "فهرست کیفیت‌های یوتیوب در دسترس نیست." };
+        const variants = entry.summary.video.map(v => ({ uri: youtubeVariantUri(v.itag, v.height), itag: v.itag, height: v.height, width: v.width, fps: v.fps, bandwidth: v.bitrate, codecs: v.codecs, name: v.height + "p" + (v.fps > 30 ? " " + v.fps + "fps" : "") }));
+        return { ok: true, type: "youtube", variants, best: variants[0] || null, audio: entry.summary.audio[0] || null, title: entry.summary.title, duration: entry.summary.duration, drm: null, isLive: false };
+      })().then(reply, (e) => reply({ ok: false, error: (e && e.message) || String(e) }));
+      return true;
+    }
+
+    case "START_YT_JOB": {
+      const tabId = senderTab >= 0 ? senderTab : (msg.tabId ?? -1);
+      const id = String(msg.id || youtubeId(msg.url || ""));
+      (async () => {
+        if (!id) return { ok: false, error: "ویدیوی یوتیوب در این صفحه پیدا نشد." };
+        let item = null;
+        if (tabId >= 0) item = ytItemOf(await readScan(tabId), id);
+        let entry = ytCache.get(id);
+        if (!entry || !entry.summary?.ok || !entry.meta) {
+          try { entry = await ytPlayerForJob(id, "", tabId); }
+          catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+        }
+        if (!item) {
+          item = ytPublicItem(id, entry.summary, msg.url || "");
+          if (tabId >= 0) await addDetected(tabId, { ...item, source: "youtube" });
+        }
+        // Highest quality with the AAC audio track, through the same engine
+        // and persisted job list as the panel download button.
+        const job = await startYoutubeJob({ tabId, item, variant: null, fresh: entry });
+        return job && job.ok === false ? job : { ok: true, jobId: job.id };
+      })().then(reply, (e) => reply({ ok: false, error: (e && e.message) || String(e) }));
+      return true;
+    }
+
+    case "YT_REFRESH": {
+      const id = str(msg.id);
+      (async () => {
+        if (!id) return { ok: false, error: "ویدیوی مشخصی برای تازه‌سازی پیدا نشد." };
+        ytCache.delete(id);
+        const entry = await ytResolve(id, { visitor: msg.visitor || "", tabId: msg.tabId ?? senderTab });
+        return entry && entry.summary?.ok ? { ok: true } : { ok: false, error: entry?.summary?.error || "تازه‌سازی اطلاعات یوتیوب ناموفق بود." };
+      })().then(reply, (e) => reply({ ok: false, error: String(e) }));
       return true;
     }
 

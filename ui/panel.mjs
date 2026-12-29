@@ -39,8 +39,9 @@ import { grabFrame, sceneTimes } from "./frames.mjs";
 
 /** OPFS root the offscreen document writes finished files into. */
 const OPFS_ROOT = "magpie";
-/** Above this many segments the job rail switches from ticks to a plain fill. */
-const TICK_LIMIT = 64;
+import { xMediaKey } from "../core/sniff.mjs";
+import { reconcileJob, jobPercent } from "./job-view.mjs";
+import { YT_WATCH, youtubeId, youtubeVariantUri } from "../core/youtube.mjs";
 /** Hover intent before the peek window opens. Long enough that a pointer
  *  crossing the list on its way somewhere else does not start a download, short
  *  enough that a deliberate stop feels immediate. */
@@ -89,7 +90,7 @@ const SCAN_BUSY_FLOOR_MS = 500;
 /** Send settings only after the user stops dragging. */
 const SETTINGS_DEBOUNCE_MS = 400;
 /** Finished rows that stay in the list before the rest fold into history. */
-const HISTORY_KEEP = 6;
+const HISTORY_KEEP = 2;
 
 const FA_DIGITS = new Intl.NumberFormat("fa-IR");
 
@@ -107,7 +108,6 @@ const STR = {
   /** Detected, but the page has not revealed a fetchable address yet. */
   scanPending: (n) => `${FA_DIGITS.format(n)} پخش‌کننده پیدا شد · در انتظار نشانی`,
   /** Detected with an address, but its preview picture is still being fetched. */
-  scanPreparing: (n) => `${FA_DIGITS.format(n)} ویدیو پیدا شد · در حال آماده‌سازی پیش‌نمایش`,
 
   /** The empty list, said honestly: a blob player is present but has no address. */
   itemsPendingTitle: "ویدیو هست، نشانی هنوز نه",
@@ -204,15 +204,15 @@ const ERR_FA = {
   HTTP_404: "نشانی منبع پیدا نشد (۴۰۴)؛ ممکن است پیوند منقضی شده باشد.",
   HTTP_429: "سرور تعداد درخواست‌ها را محدود کرده (۴۲۹)؛ کمی بعد دوباره تلاش کن.",
   HTTP_500: "سرور خطای داخلی داد (۵۰۰).",
-  TIMEOUT: "سرور به‌موقع پاسخ نداد.",
+  TIMEOUT: "پاسخ سرور طول کشید؛ کمی بعد دوباره تلاش کن.",
   SEGMENT_MISSING: "یکی از قطعه‌های ویدیو در سرور نبود.",
   KEY_FETCH_FAILED: "کلید رمزگشایی HLS به دست نیامد.",
-  VERIFY_FAILED: "فایل دانلود شد اما سالم نبود و دور ریخته شد.",
+  VERIFY_FAILED: "سلامت فایل تأیید نشد؛ منبع یا کیفیت دیگری را امتحان کن.",
   DRM: "جریان رمزگذاری‌شده (DRM) قابل دانلود نیست.",
   LIVE: "منبع پخش زنده است؛ برای ذخیره از «ضبط زنده» استفاده کن.",
   UNSUPPORTED_FORMAT: "این قالب پشتیبانی نمی‌شود.",
-  RANGE_MISMATCH: "سرور محدودهٔ بایت درخواستی را درست برنگرداند.",
-  NETWORK: "ارتباط با سرور قطع شد.",
+  RANGE_MISMATCH: "ادامهٔ فایل با بخش قبلی سازگار نیست؛ منبع را دوباره اسکن کن.",
+  NETWORK: "ارتباط با سرور قطع شد؛ اتصال را بررسی کن و دوباره تلاش کن.",
   CANCELLED: "با دستور تو متوقف شد.",
 };
 
@@ -268,10 +268,6 @@ let scanItems = [];
  *  so the panel can say "detected, waiting" instead of pretending the page is
  *  empty — and never drawn as rows. */
 let scanPending = 0;
-/** How many listable sources are withheld because their preview picture is still
- *  being fetched. Counted separately so the summary can say "preparing" rather
- *  than "waiting for an address". */
-let scanPreparing = 0;
 let jobs = [];
 let settings = { subfolder: "Magpie", concurrency: 4, liveMaxSec: 0, localExceptions: [] };
 let scanReqSeq = 0;
@@ -527,6 +523,7 @@ function kindOf(item) {
   if (!item) return "unknown";
   if (item.drm) return "drm";
   if (item.placeholder || !item.url) return "hidden";
+  if (item.kind === "youtube" || item.youtube) return item.youtube?.status === "unsupported" ? "hidden" : "youtube";
   const verdict = classify({ url: item.url, contentType: str(item.mime) || str(item.contentType) });
   if (verdict.kind === KIND.HLS || isM3u8(item.url)) return "hls";
   if (verdict.kind === KIND.DASH || isDashUrl(item.url)) return "dash";
@@ -542,12 +539,14 @@ function kindTag(item) {
   if (kind === "hls") return "HLS";
   if (kind === "dash") return "DASH";
   if (kind === "drm") return "DRM";
+  if (kind === "youtube") return "YT";
   const ext = extOf(item.url);
   return ext ? ext.toUpperCase() : mimeShort(item).toUpperCase();
 }
 
 function isPlaylistItem(item) {
-  return kindOf(item) === "hls";
+  const k = kindOf(item);
+  return k === "hls" || k === "youtube";
 }
 
 /**
@@ -649,7 +648,11 @@ function visibleItem(item) {
   // no Download. It stays in the scan (so the real URL replaces it the moment
   // the page fetches it)) but it never reaches the list.
   if (item.placeholder) return false;
-  if (!str(item.url)) return false;
+  if (item.kind === "youtube" || item.youtube) {
+    if (!/^https:\/\/www\.youtube\.com\/watch\?v=[\w-]{11}$/.test(String(item.url || ""))) return false;
+    return item.youtube?.status !== "unsupported" && item.status !== "unsupported";
+  }
+  if (!str(item.url) || xMediaKey(item.url)) return false;
   // A playlist that is a CHILD of a master already listed (a demuxed audio
   // rendition, an alternate video variant) is never its own row: the master is
   // the video, and listing its parts separately is the "one video shows up as
@@ -771,20 +774,13 @@ function setScanLabel(text) {
 }
 
 function renderSummary() {
-  const count = scanItems.filter(visibleItem).filter((item) => !itemOnShelf(item) && visibleReady(item)).length;
+  const count = scanItems.filter(visibleItem).filter((item) => !itemOnShelf(item)).length;
   const shelf = scanItems.filter(visibleItem).filter(itemOnShelf).length;
   let label;
   if (tabId < 0) label = STR.scanNoTab;
   else if (scanBusy) label = STR.scanBusy;
   else if (count > 0) label = STR.found(count);
-  // Everything found is unavailable (preview not ready, or the address is dead):
-  // they are on the shelf below, not hidden. Say so, so a full-looking page is
-  // not mistaken for empty.
-  else if (shelf > 0) {
-    // Everything found is on the shelf. If some is only waiting on a preview,
-    // say "preparing"; if it is all proven dead, say so plainly.
-    label = scanPreparing > 0 ? STR.scanPreparing(scanPreparing) : STR.foundAllUnavailable(shelf);
-  }
+  else if (shelf > 0) label = STR.foundAllUnavailable(shelf);
   // A page whose players only expose `blob:` sources has real videos that are
   // not rows yet. Saying "nothing found" there was simply false: the panel saw
   // them and is waiting for the flow behind them to be visible. The count stays
@@ -1024,6 +1020,16 @@ function updateItemRow(row, item) {
     }
   }
 
+  if (kindOf(item) === "youtube") {
+    const had = (prev && Array.isArray(prev.videos) ? prev.videos.length : 0);
+    const has = Array.isArray(item.videos) ? item.videos.length : 0;
+    if (has && has !== had) {
+      row.variantState = "";
+      row.variantResp = null;
+      row.variantQueued = false;
+      row.variantPending = null;
+    }
+  }
   const kind = kindOf(item);
   if (row.li.dataset.kind !== kind) row.li.dataset.kind = kind;
 
@@ -1036,7 +1042,7 @@ function updateItemRow(row, item) {
   // than leave a player retrying a 404 behind the list.
   if (gone && activeRow === row && previewOpen) closePreview();
   setText(row.refs.kind, kindTag(item));
-  setText(row.refs.proto, isHiddenKind(kind) ? "" : extOf(item.url).toUpperCase());
+  setText(row.refs.proto, isHiddenKind(kind) ? "" : (kind === "youtube" ? "MP4" : extOf(item.url).toUpperCase()));
   setTitle(row.refs.thumb, item.url || hostOf(item.pageUrl));
 
   renderItemFrame(row);
@@ -1069,6 +1075,9 @@ function resolutionOf(row) {
   if (pick && num(pick.height) > 0) return `${Math.round(num(pick.height))}p`;
   if (pick && num(pick.width) > 0) return `${Math.round(num(pick.width))}w`;
   const item = row.item;
+  if (item && kindOf(item) === "youtube" && Array.isArray(item.videos) && item.videos.length) {
+    return `${Math.round(num(item.videos[0].height))}p`;
+  }
   if (item && num(item.height) > 0) return `${Math.round(num(item.height))}p`;
   return "";
 }
@@ -1076,7 +1085,7 @@ function resolutionOf(row) {
 function metaOf(row) {
   const item = row.item;
   const parts = [];
-  const host = hostOf(item.url);
+  const host = kindOf(item) === "youtube" ? "YouTube" : hostOf(item.url);
   if (host) parts.push(host);
   const mime = mimeShort(item);
   if (mime) parts.push(mime);
@@ -1222,7 +1231,7 @@ function revealDownloads() {
   const inset = bar ? bar.getBoundingClientRect().height : 0;
   const head = group.getBoundingClientRect();
   const view = window.innerHeight || document.documentElement.clientHeight;
-  if (head.top >= inset && head.top < view - 24) return;
+  if (head.top >= inset && head.top < view - 200) return;
   window.scrollTo({ top: Math.max(0, head.top + window.scrollY - inset), behavior: "instant" });
 }
 
@@ -1249,9 +1258,14 @@ async function startDownload(row, mode) {
   }
 
   const button = mode === "live" ? row.refs.liveBtn : row.refs.downloadBtn;
+  if (button?.getAttribute("aria-busy") === "true") return;
   if (button) button.setAttribute("aria-busy", "true");
 
-  const variant = mode === "live" ? null : selectedVariant(row.refs.variant);
+  // YouTube quality can be sent before the dropdown round trip finishes.
+  if (kindOf(item) === "youtube" && row.refs.variant && row.refs.variant.hidden === false) {
+    // handled by selectedVariant below
+  }
+  const variant = selectedVariant(row.refs.variant);
   const res = await send({
     type: "START_JOB",
     tabId: item.tabId != null ? item.tabId : tabId,
@@ -1268,6 +1282,8 @@ async function startDownload(row, mode) {
     return;
   }
   if (res.job) upsertJob(res.job);
+  renderJobs();
+  renderEngine();
   revealDownloads();
   scheduleJobsRefresh();
 }
@@ -1313,12 +1329,21 @@ function ensureVariants(row) {
     return Promise.resolve(row.variantResp);
   }
 
+  if (kindOf(item) === "youtube" && Array.isArray(item.videos) && item.videos.length) {
+    const res = { ok: true, type: "youtube", variants: item.videos.map(v => ({ uri: youtubeVariantUri(v.itag, v.height), itag: v.itag, height: v.height, width: v.width, fps: v.fps, bandwidth: v.bitrate, codecs: v.codecs, name: `${v.height}p` })), best: item.videos[0] };
+    variantCache.set(item.url, res);
+    applyVariants(row, res);
+    return Promise.resolve(res);
+  }
   row.variantState = "loading";
   row.variantQueued = false;
   const select = row.refs.variant;
   if (select) select.setAttribute("aria-busy", "true");
 
-  row.variantPending = send({ type: "LIST_VARIANTS", url: item.url })
+  const req = kindOf(item) === "youtube"
+    ? { type: "YT_GET_VARIANTS", url: item.url, id: item.youtube?.id || youtubeId(item.url), tabId: item.tabId }
+    : { type: "LIST_VARIANTS", url: item.url };
+  row.variantPending = send(req)
     .then((res) => {
       row.variantPending = null;
       if (!row.li.isConnected) return null;
@@ -1456,7 +1481,7 @@ function needsPreviewGate(item) {
   const kind = kindOf(item);
   // Live, DRM, dead and audio-only rows either cannot be framed or are not
   // offered as video; withholding them would just hide them permanently.
-  if (kind === "drm" || kind === "hidden" || kind === "audio" || kind === "dash") return false;
+  if (kind === "drm" || kind === "hidden" || kind === "audio" || kind === "dash" || kind === "youtube") return false;
   // An audio rendition playlist (e.g. X's `/pl/mp4a/128000/x.m3u8`) never
   // produces a frame and is never a video row when the full playlist is in the
   // scan; without suppression it showed up as a second "video" that downloaded
@@ -1469,40 +1494,10 @@ function needsPreviewGate(item) {
   return true;
 }
 
-/** May this item be drawn as a row right now? */
-function visibleReady(item) {
-  if (!needsPreviewGate(item)) return true;
-  const key = itemKey(item);
-  if (revealedKeys.has(key)) return true;
-  // A freshly detected, reachable source is usable immediately. The thumbnail
-  // is an enhancement that fills in asynchronously; it must never hide a live
-  // source. Only a source with a taken preview (revealed) or a proven-dead one
-  // is governed by the shelf. This keeps resurrected/reachable sources in the
-  // main list even when their preview grab is still queued or slow.
-  if (item && item.status !== "gone" && !parkedKeys.has(key)) return true;
-  return false;
-}
-
-/**
- * Is this item parked on the "unavailable" shelf rather than in the live list?
- *
- * Two things park an item: the network proved its address dead (403/404/expired
- * — the old `gone` verdict), or its preview picture could not be produced (the
- * grab failed, or the gate gave up waiting for it). While a preview is simply
- * still being fetched the row is hidden, exactly as before — it is not parked
- * until it has actually failed, so nothing jumps on and off the shelf.
- *
- * A parked row is still DRAWN (the find is never lost), just moved below the
- * live rows and de-emphasised. It is reversible: a preview that later succeeds
- * — or an address that comes back to life — promotes it straight back up.
- */
+// A thumbnail timeout is not evidence that the media is unavailable.
+// parkedKeys controls thumbnail retries only, never row visibility.
 function itemOnShelf(item) {
-  if (!item) return false;
-  if (item.status === "gone") return true;
-  if (!needsPreviewGate(item)) return false;
-  const key = itemKey(item);
-  if (revealedKeys.has(key)) return false;
-  return parkedKeys.has(key);
+  return item?.status === "gone";
 }
 
 /** The stored preview state for an item key (never null). */
@@ -1747,7 +1742,9 @@ async function grabThumb(item) {
     }
     if (!attached) {
       const kind = kindOf(item);
-      if (kind === "hls") {
+      if (kind === "youtube") {
+        attached = true;
+      } else if (kind === "hls") {
         // A row thumbnail only needs one frame: take the opening segment
         // rather than the four-scene hover montage, so the row appears sooner
         // and uses less data.
@@ -1872,7 +1869,7 @@ function renderVariantSelect(row, variants, best) {
 
   const previous = select.value;
   const signature = usable.map((v) => v.uri).join("|");
-  if (select.dataset.sig !== signature) {
+  if (select.dataset.sig !== signature || !select.options.length) {
     select.dataset.sig = signature;
     select.textContent = "";
     const bestUri = best && best.uri;
@@ -1883,11 +1880,11 @@ function renderVariantSelect(row, variants, best) {
       option.dataset.bandwidth = variant.bandwidth != null ? String(variant.bandwidth) : "";
       option.dataset.width = variant.width != null ? String(variant.width) : "";
       option.dataset.height = variant.height != null ? String(variant.height) : "";
+      option.dataset.itag = variant.itag != null ? String(variant.itag) : "";
       option.selected = variant.uri === bestUri;
       select.appendChild(option);
     }
-  } else if (previous) {
-    select.value = previous;
+    if (previous && usable.some((v) => v.uri === previous)) select.value = previous;
   }
   setHidden(select, false);
 }
@@ -1916,6 +1913,7 @@ function selectedVariant(select) {
     bandwidth: Number(option.dataset.bandwidth) || 0,
     width: Number(option.dataset.width) || 0,
     height: Number(option.dataset.height) || 0,
+    ...(option.dataset.itag ? { itag: Number(option.dataset.itag) } : {}),
   };
 }
 
@@ -1941,12 +1939,14 @@ function renderItems() {
   const listable = scanItems
     .filter(visibleItem)
     .filter((item) => !dupAudio.has(itemKey(item)));
+  const order = new Map([...itemRows.keys()].map((key, i) => [key, i]));
+  const rank = (item) => order.get(itemKey(item)) ?? order.size;
   const live = listable
-    .filter((item) => visibleReady(item) && !itemOnShelf(item))
-    .sort((a, b) => goneRank(a) - goneRank(b));
+    .filter((item) => !itemOnShelf(item))
+    .sort((a, b) => goneRank(a) - goneRank(b) || rank(a) - rank(b));
   const shelf = listable
     .filter((item) => itemOnShelf(item))
-    .sort((a, b) => goneRank(a) - goneRank(b));
+    .sort((a, b) => goneRank(a) - goneRank(b) || rank(a) - rank(b));
   const divider = dividerNode(shelf.length);
 
   // The drawn order: live rows, then the divider (with its fold toggle), then
@@ -1993,7 +1993,7 @@ function renderItems() {
   shelf.forEach((item) => paint(item, true));
 
   // The divider sits between the two groups; it is created once and reused.
-  if (shelf.length > 0 && divider) el.items.appendChild(divider);
+  if (shelf.length > 0 && divider && !divider.isConnected) el.items.appendChild(divider);
   orderRows(el.items, orderedKeys);
 
   // Visibility, applied AFTER placement so a folded row never flashes:
@@ -2107,12 +2107,17 @@ function orderRows(container, keys) {
 function moveInto(container, keys) {
   const byKey = new Map();
   for (const child of Array.from(container.children)) byKey.set(child.dataset.key, child);
-  const frag = document.createDocumentFragment();
+  // Do not detach every video, focused selector and progress bar on insert.
+  let cursor = container.firstElementChild;
   for (const key of keys) {
     const node = byKey.get(key);
-    if (node) frag.appendChild(node);
+    if (!node) continue;
+    if (node !== cursor) {
+      if (container.moveBefore) container.moveBefore(node, cursor);
+      else container.insertBefore(node, cursor);
+    }
+    cursor = node.nextElementSibling;
   }
-  container.appendChild(frag);
 }
 
 // ---------------------------------------------------------------------------
@@ -3027,6 +3032,10 @@ async function openPreview(row) {
     previewMessage(STR.dashNoPreview);
     return;
   }
+  if (kind === "youtube") {
+    previewMessage("پیش‌نمایش داخل پنل برای یوتیوب پس از دانلود فایل کامل در دسترس است.");
+    return;
+  }
   if (kind === "hls" || isM3u8(url)) {
     if (!window.Hls || (window.Hls.isSupported && !window.Hls.isSupported())) {
       previewMessage(STR.hlsMissing);
@@ -3122,6 +3131,7 @@ function isRunning(job) {
 }
 
 function jobTitle(job) {
+  if (job && job.kind === "youtube" && str(job.title)) return str(job.title);
   const name = str(job.name) || str(job.filename);
   if (name) return name;
   const title = str(job.title).trim();
@@ -3129,19 +3139,6 @@ function jobTitle(job) {
   const file = fileNameOf(job.url);
   if (file) return file;
   return hostOf(job.url) || STR.untitled;
-}
-
-function jobPercent(job) {
-  const progress = job.progress || {};
-  const total = num(progress.segmentsTotal) || num(job.segmentsTotal);
-  const done = num(progress.segmentsDone) || num(job.segmentsDone);
-  if (total > 0) return clamp((done / total) * 100, 0, 100);
-  if (job.state === "done") return 100;
-  const received = num(progress.bytesReceived) || num(job.bytes);
-  const all = num(progress.bytesTotal) || num(job.totalBytes);
-  if (all > 0) return clamp((received / all) * 100, 0, 100);
-  if (num(progress.percent) > 0) return clamp(num(progress.percent), 0, 100);
-  return null;
 }
 
 function jobBadge(job) {
@@ -3185,10 +3182,11 @@ function jobMeta(job) {
   const done = num(job.segmentsDone) || num((job.progress || {}).segmentsDone);
 
   if (job.live && num(job.recordedSec) > 0) parts.push(fmtDuration(job.recordedSec));
-  if (total > 0) parts.push(`${done}/${total}`);
+  if (job.variant?.height) parts.push(`${job.variant.height}p`);
+  if (total > 0 && job.state !== "done") parts.push(`${done}/${total}`);
   if (percent != null && percent < 100) parts.push(`${Math.floor(percent)}%`);
 
-  const bytes = fmtBytes(num(job.bytes) || num((job.progress || {}).bytesReceived));
+  const bytes = fmtBytes(num(job.output?.size) || num(job.progress?.bytesReceived) || num(job.bytes));
   if (bytes) parts.push(bytes);
   const speed = isRunning(job) ? fmtSpeed(job.speed) : "";
   if (speed) parts.push(speed);
@@ -3223,6 +3221,7 @@ function jobNote(job) {
     return at ? STR.liveRecording(at) : "";
   }
   if (job.state === "done") {
+    if (job.sequenceGaps > 0) return "ضبط ذخیره شد، اما بخشی از پخش زنده در دسترس نبود.";
     if (job.mergeFailed) return STR.mergeFailedNote;
     if (job.mergeSkipped) return STR.mergeSkippedNote;
     if (job.live) {
@@ -3279,8 +3278,6 @@ function createJobRow(key) {
       retryBtn: li.querySelector(".retry-btn"),
       removeBtn,
     },
-    railMode: "",
-    ticks: 0,
   };
 
   actions.addEventListener("click", (event) => onJobAction(row, event));
@@ -3310,6 +3307,7 @@ function updateJobRow(row, job) {
   setHidden(row.refs.note, !note);
 
   const error = jobError(job);
+  setHidden(row.refs.err.closest("details"), !error);
   setText(row.refs.err, error);
   setHidden(row.refs.err, !error);
 
@@ -3319,62 +3317,19 @@ function updateJobRow(row, job) {
 
 function renderRail(row, job) {
   const rail = row.refs.rail;
-  if (!rail) return;
-
-  const total = num(job.segmentsTotal) || num((job.progress || {}).segmentsTotal);
-  const done = num(job.segmentsDone) || num((job.progress || {}).segmentsDone);
   const percent = jobPercent(job);
-  const live = !!job.live;
-
-  // A live recording has no total to divide, so it cannot show a percentage:
-  // the tape crawls instead of filling, and only while the capture runs.
-  const liveTape = live && !total && isRunning(job);
-  if (rail.classList.contains("is-live") !== liveTape) rail.classList.toggle("is-live", liveTape);
-
-  setHidden(rail, live && !total && !liveTape);
-  // Screen readers get the same number the rail shows visually.
-  const ariaNow = percent == null ? 0 : Math.max(0, Math.min(100, Math.round(percent * 10) / 10));
-  setAttr(rail, "aria-valuenow", liveTape ? "0" : String(ariaNow));
-  if (liveTape) setAttr(rail, "aria-valuetext", "recording");
-  else setAttr(rail, "aria-valuetext", `${ariaNow}%`);
-  if (liveTape) return;
-
-  // Tick mode draws one mark per segment, so the rail reads as a capture strip.
-  // It only makes sense while there are few enough segments to count.
-  const tickMode = !live && total > 0 && total <= TICK_LIMIT;
-
-  if (!tickMode) {
-    if (row.railMode !== "fill") {
-      row.railMode = "fill";
-      row.ticks = 0;
-      rail.textContent = "";
-      rail.appendChild(row.refs.fill);
-    }
-    const pct = percent == null ? 0 : Math.round(percent * 10) / 10;
-    if (rail.style.getPropertyValue("--pct") !== String(pct)) rail.style.setProperty("--pct", String(pct));
+  const live = job.live && isRunning(job);
+  rail.classList.toggle("is-live", !!live);
+  setHidden(rail, percent == null && !live);
+  if (percent == null) {
+    rail.removeAttribute("aria-valuenow");
+    setAttr(rail, "aria-valuetext", live ? STR.jobLive : "حجم نامشخص");
     return;
   }
-
-  if (row.railMode !== "ticks" || row.ticks !== total) {
-    row.railMode = "ticks";
-    row.ticks = total;
-    rail.textContent = "";
-    for (let i = 0; i < total; i += 1) {
-      const tick = document.createElement("span");
-      tick.className = "rail__tick";
-      rail.appendChild(tick);
-    }
-  }
-
-  const children = rail.children;
-  const active = isRunning(job) ? done : -1;
-  for (let i = 0; i < children.length; i += 1) {
-    const tick = children[i];
-    const isDone = i < done;
-    const isActive = i === active;
-    if (tick.classList.contains("is-done") !== isDone) tick.classList.toggle("is-done", isDone);
-    if (tick.classList.contains("is-active") !== isActive) tick.classList.toggle("is-active", isActive);
-  }
+  const value = String(Math.floor(percent));
+  setAttr(rail, "aria-valuenow", value);
+  setAttr(rail, "aria-valuetext", `${value}%`);
+  if (rail.style.getPropertyValue("--pct") !== value) rail.style.setProperty("--pct", value);
 }
 
 function renderJobActions(row, job) {
@@ -3539,29 +3494,24 @@ function itemKeyForJob(job) {
   return str(job.itemId) || str(job.url);
 }
 
+function queueOrder(a, b) {
+  return Number(isRunning(b)) - Number(isRunning(a)) || num(b.createdAt) - num(a.createdAt);
+}
+
 function upsertJob(job) {
   if (!job || !job.id) return;
   const index = jobs.findIndex((entry) => entry.id === job.id);
   if (index >= 0) {
     const prev = jobs[index];
-    // A stale update must never roll back a newer terminal/revision record.
-    if (
-      num(job.revision) > 0 &&
-      num(prev.revision) > 0 &&
-      num(job.revision) < num(prev.revision)
-    ) {
-      return;
-    }
-    const merged = { ...prev, ...job };
-    if (job.progress && prev.progress) merged.progress = { ...prev.progress, ...job.progress };
-    jobs[index] = merged;
+    jobs[index] = reconcileJob(prev, { ...prev, ...job });
   } else {
     jobs.push(job);
   }
-  jobs.sort((a, b) => num(b.createdAt) - num(a.createdAt));
+  jobs.sort(queueOrder);
 }
 
 function renderJobs() {
+  setHidden($("queue-jump"), !jobs.length);
   const keep = new Set();
   for (const job of jobs) {
     const key = str(job.id);
@@ -3757,16 +3707,14 @@ async function saveSettings() {
 function normalizeItems(reply) {
   if (!reply || !Array.isArray(reply.items)) {
     scanPending = 0;
-    scanPreparing = 0;
     return [];
   }
-  // A video is listed only once its preview picture exists.
+  // Never wait for thumbnails before listing a usable address.
   const rows = reply.items.filter(visibleItem);
   // Detected but not yet row-worthy: a blob player still waiting for the page
   // to fetch the stream behind it, or an item whose preview picture is still
   // being fetched. Counted for the summary only.
   scanPending = reply.items.filter((i) => i && i.placeholder).length;
-  scanPreparing = reply.items.filter((i) => i && visibleItem(i) && !visibleReady(i)).length;
   return rows;
 }
 
@@ -3775,7 +3723,6 @@ async function loadScan() {
   if (requestTab < 0) {
     scanItems = [];
     scanPending = 0;
-    scanPreparing = 0;
     return;
   }
   const seq = ++scanReqSeq;
@@ -3785,7 +3732,7 @@ async function loadScan() {
   // When a newer loadScan request is in flight, ignore this older one unless
   // the current list is empty and this reply actually carries useful rows.
   const hasRows = !!(reply && Array.isArray(reply.items) && reply.items.length > 0);
-  if (seq !== scanReqSeq && scanItems.length > 0) return;
+  if (seq !== scanReqSeq) return;
   if (!reply || !Array.isArray(reply.items)) return; // invalid reply must preserve the last good list
   const version = `${reply.updatedAt || 0}:${reply.items.length}:${reply.items.map((i) => `${i.id || ""}@${i.url || ""}:${i.status || ""}`).join("|")}`;
   if (lastScanTab === requestTab && lastScanVersion === version && !hasRows) return;
@@ -3807,9 +3754,10 @@ async function loadScanOrRescan() {
 /** Every route into the job list goes through here, so the newest job is always
  *  the top row and a stale copy can never reorder the list behind the user. */
 function setJobs(list) {
-  jobs = (Array.isArray(list) ? list : [])
-    .filter((job) => job && job.id)
-    .sort((a, b) => num(b.createdAt) - num(a.createdAt));
+  if (!Array.isArray(list) || list.some((entry) => !entry?.id)) return;
+  const previous = new Map(jobs.map((job) => [job.id, job]));
+  jobs = list.map((job) => reconcileJob(previous.get(job.id), job))
+    .sort(queueOrder);
 }
 
 async function loadJobs() {
@@ -3884,7 +3832,6 @@ function resetForTab() {
   closePreview();
   scanItems = [];
   scanPending = 0;
-  scanPreparing = 0;
   lastScanVersion = "";
   lastScanTab = -1;
   scanReqSeq += 1;
@@ -4151,11 +4098,11 @@ function onRuntimeMessage(msg) {
         // An empty broadcast must not erase rows the panel already holds from a
         // fresh detection; a real navigation clears through storage/session.
         if (msg.items.length === 0 && scanItems.length > 0) return false;
+        scanReqSeq += 1;
         lastScanVersion = `${msg.updatedAt || 0}:${msg.items.length}:${msg.items.map((i) => `${i.id || ""}@${i.url || ""}:${i.status || ""}`).join("|")}`;
         lastScanTab = tabId;
         scanItems = msg.items.filter(visibleItem);
         scanPending = msg.items.filter((i) => i && i.placeholder).length;
-        scanPreparing = msg.items.filter((i) => i && visibleItem(i) && !visibleReady(i)).length;
         renderSummary();
         paintItemsSoon();
         setScanBusy(false);
@@ -4194,10 +4141,15 @@ function applyProgress(msg) {
     scheduleJobsRefresh();
     return;
   }
-  const progress = msg.progress && typeof msg.progress === "object" ? msg.progress : msg;
-  job.progress = { ...(job.progress || {}), ...progress };
+  if (FINISHED.has(job.state)) return;
+  const progress = { ...msg.progress };
+  for (const key of ["segmentsDone", "segmentsTotal", "bytesTotal", "bytesReceived", "percent"]) {
+    if (msg[key] != null) progress[key] = msg[key];
+  }
+  if (msg.bytes != null) progress.bytesReceived = msg.bytes;
+  job.progress = reconcileJob(job, { ...job, progress }).progress;
   if (msg.state) job.state = msg.state;
-  for (const field of ["bytes", "segmentsDone", "segmentsTotal", "totalBytes", "speed", "eta", "recordedSec", "live", "stopReason"]) {
+  for (const field of ["totalBytes", "speed", "eta", "recordedSec", "live", "stopReason"]) {
     if (msg[field] != null) job[field] = msg[field];
   }
   // The reason travels on the same message as the `failed`/`unsupported` state.
@@ -4226,9 +4178,10 @@ function onStorageChanged(changes, area) {
     const key = `scan:${tabId}`;
     if (changes[key]) {
       const value = changes[key].newValue;
-      scanItems = value && Array.isArray(value.items) ? value.items.filter(visibleItem) : [];
-      scanPending = value && Array.isArray(value.items) ? value.items.filter((i) => i && i.placeholder).length : 0;
-      scanPreparing = value && Array.isArray(value.items) ? value.items.filter((i) => i && visibleItem(i) && !visibleReady(i)).length : 0;
+      if (value != null && !Array.isArray(value.items)) return;
+      scanReqSeq += 1;
+      lastScanVersion = "";
+      scanItems = normalizeItems(value);
       renderSummary();
       paintItemsSoon();
       setScanBusy(false);
@@ -4239,6 +4192,7 @@ function onStorageChanged(changes, area) {
   if (changes.jobs && changes.jobs.newValue) {
     const value = changes.jobs.newValue;
     if (Array.isArray(value) || (value && typeof value === "object")) {
+      jobsReqSeq += 1;
       jobsBootstrapped = true;
       setJobs(Array.isArray(value) ? value : Object.values(value));
       paintJobsSoon();
@@ -4257,6 +4211,7 @@ async function boot() {
     return;
   }
   bind();
+  $("queue-jump").addEventListener("click", revealDownloads);
   bindListEvents();
   watchTabs();
   paintSkeletons();

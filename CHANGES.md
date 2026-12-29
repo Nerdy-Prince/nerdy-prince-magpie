@@ -3,6 +3,35 @@
 All notable changes are recorded here, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## 3.9.0 — YouTube support
+
+- Add a dedicated YouTube detection and download system: the top watch page reports its media ID and public player response; public metadata is resolved from the page's own origin without cookies or login bypass.
+- Show one YouTube row (YT badge) with quality options (1080p–144p, H.264) and a separate AAC audio track; direct non-DRM H.264/AAC tracks are preferred (WebM/VP9, cipher-only and OTF formats are skipped).
+- Download video and AAC tracks concurrently with byte-range verification and retries, remux them losslessly into one MP4, and verify both tracks after merging.
+- Both the panel quality selector and the on-page one-click Download button start YouTube jobs; one-click chooses the highest available quality. Signed media URLs stay in memory and are never saved in scan rows or jobs; retries fetch fresh metadata.
+- Keep the existing generic media detector unchanged for other sites.
+
+## 3.8.8 — X timeline one-click
+
+- Match blob players to the exact X media ID before considering page-wide preloads. Reject ambiguous matches and opaque segment URLs instead of starting a partial download.
+
+## 3.8.7 — X media selection
+
+- Exclude timestamped X audio/video segments and init files from detection. Resolve fragment clicks against a unique same-media master and keep progressive MP4s available.
+
+## 3.8.6 — 2026-12-28 — Live HLS recording
+
+- Wait for the first complete segment on a newly started live playlist. Refresh a sliding window on 404/410 with bounded retries. Report sequence gaps instead of throwing an undefined-variable error.
+- Preserve the selected panel quality, interrupt pending polls on Stop and finalize complete segments. Surface close errors rather than reporting success.
+- `npm run test:live` exercises the panel button and one-click message path, manual stop, and audio/video decoding with ffprobe and ffmpeg.
+
+## 3.8.5 — 2026-12-28 — One-click quality and queue stability
+
+- Check nearby detected HLS masters for the selected rendition and use the panel's best variant when possible. Missing or inaccessible masters can still limit available tracks.
+- Reconcile live and stored progress, keep a single rail, show bytes for unknown lengths and reserve 100% for saved files.
+- Keep playable rows visible after thumbnail failures. Prioritize active transfers, fold older history and put technical errors behind expandable details.
+- `npm run test:queue` exercises split audio, adaptive quality and stale progress. Requires `ffprobe` on PATH.
+
 ## 3.8.4 — 2026-12-28 — Reliability pass: capture, retries, Range identity, local/VPN endpoint safety, panel ordering
 
 ### Fixed

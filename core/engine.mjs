@@ -30,7 +30,7 @@ import { errorCodeForStatus, ERROR, JobError } from "./job.mjs";
 import { fetchWithTimeout, RETRY_DEFAULTS, readBody, readText, timedChunks, sleepAbortable, parseRetryAfter } from "./retry.mjs";
 import { muxTracks, extractSamples, parseTracks, HANDLER } from "./mp4.mjs";
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 
 // ---------------------------------------------------------------------------
 // HTTP with the brief's retry policy
@@ -272,8 +272,21 @@ export async function resolveHls(playlistUrl, opts = {}) {
  * Kept in one place so the master, media and audio routes cannot drift apart.
  */
 async function finishPlan({ variant, master, media, audioMedia = null, audioVariant = null, kind = null, opts = {} }) {
-  if (!media.segments.length) {
-    throw new JobError(ERROR.UNSUPPORTED_FORMAT, "playlist contains no segments");
+  // Some live encoders publish the playlist before the first complete segment.
+  // Only wait for a live recording, never an empty VOD or an invalid response.
+  for (const track of [media, audioMedia]) {
+    if (!track) continue;
+    for (let retry = 0; opts.waitForLive && track.isLive && !track.segments.length && track.targetDuration > 0 && retry < 5; retry++) {
+      await (opts.sleep || sleepAbortable)(pollDelay(track), opts.signal);
+      const response = await request(track.url, opts);
+      const next = parsePlaylist(await readText(response, 8 * 1024 * 1024, opts.signal), track.url);
+      if (next.type !== "media") throw new JobError(ERROR.UNSUPPORTED_FORMAT, "unexpected live master");
+      Object.assign(track, next);
+    }
+    if (!track.segments.length) {
+      if (opts.waitForLive && track.isLive) throw new JobError(ERROR.TIMEOUT, "no complete live segment yet");
+      throw new JobError(ERROR.UNSUPPORTED_FORMAT, "playlist contains no segments");
+    }
   }
   if (media.segments.some((s) => s.byteRange)) {
     throw new JobError(ERROR.UNSUPPORTED_FORMAT, "unsupported: EXT-X-BYTERANGE playlists");
@@ -618,15 +631,18 @@ export async function runLive(plan, store, name, opts = {}) {
   // ordinary "aborted" stop the caller expects.
   const fixedPoll = Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0 ? opts.pollIntervalMs : 0;
 
-  const seen = new Set();
+  let lastSeq = -1;
+  let gaps = 0;
+  let expired = 0;
+  let empty = 0;
   let written = 0;
   let recorded = 0;
   let stopReason = "unknown";
-  let attachmentsDone = new Set();
+  const attachmentsDone = new Set();
   const started = Date.now();
 
   try {
-    for (;;) {
+    windows: for (;;) {
       if (opts.signal && opts.signal.aborted) {
         stopReason = "aborted";
         break;
@@ -638,7 +654,7 @@ export async function runLive(plan, store, name, opts = {}) {
       // escape as a thrown error out of the whole recording.
       let text;
       try {
-        text = await request(plan.mediaUrl, reqOpts).then((r) => readText(r));
+        text = await request(plan.mediaUrl, reqOpts).then((r) => readText(r, 8 * 1024 * 1024, reqOpts.signal));
       } catch (err) {
         if (opts.signal && opts.signal.aborted) {
           stopReason = "aborted";
@@ -647,27 +663,20 @@ export async function runLive(plan, store, name, opts = {}) {
         throw err;
       }
       const media = parsePlaylist(text, plan.mediaUrl);
-      // A smart CDN or a rotated proxy may return a playlist for a different
-      // stream / media sequence. Never write an older or unrelated window into
-      // a live recording: reset to the first segment after a long gap is left
-      // to the server, and skip sequences behind what we already wrote.
-      if (media.mediaSequence != null && Number.isFinite(media.mediaSequence)) {
-        const meta = plan._liveMeta || (plan._liveMeta = { lastSeq: Number(media.mediaSequence) - 1, gaps: 0 });
-        if (media.mediaSequence < meta.lastSeq + 1) {
-          const behind = media.mediaSequence < meta.lastSeq - (media.segments.length + 1);
-          if (behind) throw new JobError(ERROR.RANGE_MISMATCH, `live playlist moved backwards (seq ${media.mediaSequence} < ${meta.lastSeq})`);
-        }
-        if (meta.lastSeq >= 0 && media.mediaSequence > meta.lastSeq + 1) {
-          meta.gaps += 1;
-          progress && progress;
-        }
+      if (media.type !== "media" || media.segments.some(seg => seg.byteRange)) {
+        throw new JobError(ERROR.UNSUPPORTED_FORMAT, "unexpected live playlist format");
+      }
+      if (hlsDrmReasons(media).length) throw new JobError(ERROR.DRM, "unsupported live DRM");
+      if (media.segments.length && media.mediaSequence < lastSeq - (media.segments.length + 1)) {
+        throw new JobError(ERROR.RANGE_MISMATCH, "live playlist moved backwards");
       }
       if (!media.segments.length) {
         if (!media.isLive) {
           stopReason = "endlist";
           break;
         }
-        await sleep(fixedPoll || pollDelay(media));
+        if (++empty > 5) throw new JobError(ERROR.TIMEOUT, "empty live window");
+        await sleepAbortable(fixedPoll || pollDelay(media), opts.signal);
         continue;
       }
 
@@ -681,10 +690,9 @@ export async function runLive(plan, store, name, opts = {}) {
         attachmentsDone.add(initUrl);
       }
 
-      let lastSeq = -1;
+      empty = 0;
       for (const seg of media.segments) {
-        if (seen.has(seg.sequence)) continue;
-        if (Number.isFinite(seg.sequence)) lastSeq = Math.max(lastSeq, seg.sequence);
+        if (seg.sequence <= lastSeq) continue;
         if (opts.signal && opts.signal.aborted) {
           stopReason = "aborted";
           break;
@@ -697,12 +705,20 @@ export async function runLive(plan, store, name, opts = {}) {
           keyBytes[seg.key.uri] = kb.slice(0, 16);
         }
 
-        const buf = await fetchSegment(seg, keyBytes, reqOpts);
-        await handle.append(buf);
-        seen.add(seg.sequence);
-        if (plan._liveMeta && Number.isFinite(seg.sequence)) {
-          plan._liveMeta.lastSeq = Math.max(plan._liveMeta.lastSeq, seg.sequence);
+        let buf;
+        try {
+          buf = await fetchSegment(seg, keyBytes, reqOpts);
+        } catch (err) {
+          // A sliding playlist can lose its oldest segment between GETs.
+          // Re-read the window, never blindly skip or retry a permanent error.
+          if (!media.isLive || ![404, 410].includes(err.details?.status) || ++expired > 3) throw err;
+          await sleepAbortable(fixedPoll || pollDelay(media), opts.signal);
+          continue windows;
         }
+        await handle.append(buf);
+        if (lastSeq >= 0 && seg.sequence > lastSeq + 1) gaps++;
+        lastSeq = seg.sequence;
+        expired = 0;
         written++;
         recorded += seg.duration || 0;
         onSegment(written - 1);
@@ -727,23 +743,21 @@ export async function runLive(plan, store, name, opts = {}) {
         break;
       }
 
-      await sleep(fixedPoll || pollDelay(media));
+      await sleepAbortable(fixedPoll || pollDelay(media), opts.signal);
     }
 
-    return {
-      ok: true,
-      bytesWritten: handle.size,
-      segmentsDone: written,
-      total: written,
-      format: plan.format,
-      live: true,
-      recordedSec: recorded,
-      sequenceGaps: (plan._liveMeta && plan._liveMeta.gaps) || 0,
-      stopReason,
-    };
+  } catch (err) {
+    // Stop during a pending body read or poll still saves complete segments.
+    if (!opts.signal?.aborted || !(err.name === "AbortError" || [ERROR.CANCELLED, ERROR.TIMEOUT].includes(err.code))) throw err;
+    stopReason = "aborted";
   } finally {
-    await handle.close().catch(() => {});
+    await handle.close();
   }
+  if (!written) throw new JobError(ERROR.SEGMENT_MISSING, "no complete live segments recorded");
+  return {
+    ok: true, bytesWritten: handle.size, segmentsDone: written, total: written,
+    format: plan.format, live: true, recordedSec: recorded, sequenceGaps: gaps, stopReason,
+  };
 }
 
 /** Poll a bit faster than the target duration, so a segment is rarely missed. */
@@ -1076,7 +1090,7 @@ export async function runDirect(url, store, name, opts = {}) {
       await handle.append(out);
       appended += out.length;
       received = (contentRange ? rangeStart : 0) + appended;
-      onProgress(received, fullSize || handle.size);
+      onProgress(received, fullSize || 0);
     };
     const pushChunk = async (chunk) => {
       if (!chunk || !chunk.length) return;

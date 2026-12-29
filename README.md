@@ -1,6 +1,6 @@
 # <img src=".github/np/logo.svg" width="44" height="44" align="absmiddle" alt=""> Magpie
 
-Magpie finds videos and audio streams on the page you’re viewing. Preview a stream in the side panel before you download it, or start recording a live HLS broadcast.
+Magpie finds videos and audio streams on the page you’re viewing — including YouTube — previews a stream in the side panel before you download it, and records a live HLS broadcast.
 
 ![Magpie — Video downloads & live recording](.github/np/banner.png)
 
@@ -21,6 +21,7 @@ stream on a page — and brings them home **verified**. It is a Manifest V3 Chro
 extension with a live preview, resumable downloads, live HLS recording, and a pure-Rust-free,
 honest output path: nothing is re-encoded, everything is checked before it is saved.
 
+> **3.9.0** adds native **YouTube download**: watch pages become one `YT` row with H.264/AAC quality choices (up to 1080p), lossless track merging, and one-click support. See **What it does** below.
 > v1.x was an MSE/popup recorder, fully replaced by the 2.0 rewrite. **3.8.x** turns
 > every download into a standard playable `.mp4` (MPEG-TS and fragmented MP4 are remuxed
 > without re-encoding), eliminates multi-second download stalls with an OPFS sync writer,
@@ -94,6 +95,7 @@ honest output path: nothing is re-encoded, everything is checked before it is sa
   APIs) are never promoted into the media list; genuine local media on any port still works, and an
   exact local endpoint can be allowlisted in Settings. Magpie never scans local ports or changes
   global proxy configuration.
+  - **YouTube support (3.9.0):** dedicated YouTube detection turns a watch page into one `YT` row with quality choices (1080p–144p, H.264) and an AAC audio track. Video and audio are downloaded with verified byte ranges, remuxed losslessly into one MP4, and verified again. Works from the panel selector and the one-click overlay; no login, cookie, proxy or DRM bypass is used.
 
 ### Install (unpacked)
 
@@ -186,7 +188,7 @@ site's rules is the user's responsibility.
 **ساختهٔ [Nerdy Prince](https://github.com/Nerdy-Prince)** · **X: [@Nerdy_Prince1](https://x.com/Nerdy_Prince1)** · **مخزن: [nerdy-prince-magpie](https://github.com/Nerdy-Prince/nerdy-prince-magpie)**
 
 مثل پرنده‌ای که نامش را از آن گرفته، **Magpie** هر چیز براق صفحه را جمع می‌کند — هر ویدیو و
-صدای قابل‌دسترسی — و **تأییدشده** به خانه می‌آورد. یک اکستنشن پنل‌کناری Chrome با Manifest V3،
+صدای قابل‌دسترسی (از جمله یوتیوب) — و **تأییدشده** به خانه می‌آورد. یک اکستنشن پنل‌کناری Chrome با Manifest V3،
 پیش‌نمایش زنده، دانلود قابل‌ادامه، ضبط زندهٔ HLS، و خروجی صادقانه: هیچ چیزی دوباره انکود نمی‌شود و
 همه‌چیز پیش از ذخیره بررسی می‌شود.
 
@@ -227,6 +229,7 @@ site's rules is the user's responsibility.
   تصویر می‌چسبد. یک دکمهٔ کوچکِ محو/نمایش در **بالای ویدیو** (دور از نوار کنترل پخش‌کننده)
   هر دو دکمه را با یک کلیک محو و دوباره ظاهر می‌کند. دکمهٔ **ضبط** خودِ عنصر در حال پخش را
   ضبط می‌کند، پس از پس پخش‌کنندهٔ محافظت‌شده (MSE/`blob:`، مثل یوتیوب) هم برمی‌آید.
+- **پشتیبانی یوتیوب (نسخهٔ ۳.۹.۰):** تشخیص اختصاصی یوتیوب هر صفحهٔ تماشا را به یک ردیف `YT` با انتخاب کیفیت (۱۰۸۰p تا ۱۴۴p، H.264) و مسیر صدای AAC تبدیل می‌کند. تصویر و صدا با بازه‌های بایتی تأییدشده دانلود و بدون انکود مجدد در یک MP4 سالم ادغام می‌شوند. هم از انتخاب کیفیت پنل و هم با دکمهٔ دانلود یک‌کلیکی روی ویدیو کار می‌کند؛ از ورود، کوکی، پروکسی یا دور زدن DRM استفاده نمی‌شود.
 - **صدای جداگانه ادغام می‌شود، نه دور ریخته:** اگر صدای یک استریم در رندیشن جداگانهٔ HLS یا
   مجموعهٔ DASH باشد، هر دو مسیر دانلود و در یک فایل **با صدا** ریمکس می‌شوند (بایت‌های کدشده
   دست‌نخورده — بدون انکود مجدد). این برای شکل رایج CDN هم که روی variant هر دو کدک را
@@ -246,9 +249,9 @@ site's rules is the user's responsibility.
 | بخش | فایل | نقش |
 |---|---|---|
 | سرویس‌ورکر | `background.js` | هماهنگی، ذخیرهٔ وضعیت، `chrome.downloads`، قواعد Referer با DNR |
-| شناسایی | `content/detect.js` | عناصر، shadow DOM، iframe، resource timing، JSON-LD، سیگنال DRM |
+| شناسایی | `content/detect.js` | عناصر، shadow DOM، iframe، resource timing، JSON-LD، سیگنال DRM، صفحهٔ یوتیوب |
 | طبقه‌بندی | `core/classify.mjs` | **تنها منبع حقیقت** برای پسوند/Content-Type/نوع |
-| موتور | `core/*.mjs` | تجزیهٔ پلی‌لیست/MPD، AES-128، muxer خالص JS، تأیید، ماشین وضعیت، retry |
+| موتور | `core/*.mjs` | تجزیهٔ پلی‌لیست/MPD، AES-128، muxer خالص JS، تأیید، ماشین وضعیت، retry، یوتیوب (`youtube.mjs` / `youtube-job.mjs`) |
 | دانلود | `offscreen/*.mjs` | **تنها** جایی که دانلود شبکه انجام می‌شود؛ نوشتن بی‌درنگ در OPFS |
 | رابط | `ui/panel.*`, `ui/player.*` | پنل کناری و اتاق نمایش |
 | تم | `ui/tokens.css` | توکن‌های رنگ/فاصله/شکل/حرکت، تم روشن و تاریک |

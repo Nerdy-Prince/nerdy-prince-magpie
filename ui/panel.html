@@ -149,6 +149,7 @@
   </main>
 
   <footer id="statusbar" class="statusbar">
+    <button id="queue-jump" class="btn btn--tiny" type="button" aria-controls="jobs" hidden>دانلودها ↓</button>
     <span id="engine-status" class="statusbar__engine" role="status" aria-live="polite">
       آماده · منتظر دستور
     </span>
@@ -238,7 +239,7 @@
 
       <p class="job__meta num" data-meta></p>
       <p class="job__note" data-note hidden></p>
-      <p class="job__err" data-err hidden></p>
+      <details hidden><summary>جزئیات خطا</summary><p class="job__err" data-err hidden></p></details>
 
       <div class="job__actions">
         <button class="btn btn--tiny resume-btn" type="button" hidden>ادامه</button>

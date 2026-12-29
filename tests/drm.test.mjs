@@ -415,14 +415,22 @@ test("a failed response demotes an existing row but never creates one", async ()
   let scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
   assert.equal(scan ? scan.items.length : 0, 0, "no row from a failure");
 
-  // Then: the same URL served a good response, so it becomes a row...
+  // A DOM report after the failure creates a row but does not prove recovery.
   await send(
     { type: "DETECTED", url: dead, contentType: "video/mp4", pageUrl: "https://page.test/" },
     { tab: { id: tabId }, frameId: 0 }
   );
   scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
   assert.equal(scan.items.length, 1);
-  assert.equal(scan.items[0].status, "ready");
+  assert.equal(scan.items[0].status, "gone", "DOM detection does not override a 404");
+  const request = { tabId, requestId: "recover", url: dead, type: "media", frameId: 0, method: "GET" };
+  base.events.beforeRequest.fire(request);
+  base.events.responseStarted.fire({ ...request, statusCode: 206,
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }] });
+  await new Promise((r) => setTimeout(r, 30));
+  scan = (await base.chrome.storage.session.get(`scan:${tabId}`))[`scan:${tabId}`];
+  assert.equal(scan.items.length, 1);
+  assert.equal(scan.items[0].status, "ready", "a successful media response restores the row");
 
   // ...and only then a 410 can mark it gone.
   base.events.completed.fire(

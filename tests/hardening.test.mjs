@@ -377,3 +377,56 @@ test("local non-media control-plane HTTP response is not promoted into the scan"
   // Classifier still classifies the URL shape (policy is a separate gate).
   assert.notEqual(classify({ url, contentType: "application/json" }).kind, "unresolved");
 });
+
+import { reconcileJob, jobPercent } from "../ui/job-view.mjs";
+
+test("panel: stale snapshots cannot rewind segment progress or reopen saved files", () => {
+  const old = { id: "m", revision: 1, state: "downloading", progress: { segmentsDone: 2, segmentsTotal: 10 } };
+  const tick = reconcileJob(old, { ...old, progress: { segmentsDone: 8 } });
+  assert.equal(jobPercent(reconcileJob(tick, old)), 80);
+  const saved = reconcileJob(tick, { ...old, revision: 2, state: "done" });
+  assert.equal(jobPercent(reconcileJob(saved, old)), 100);
+  assert.equal(jobPercent({ ...old, state: "done" }), 100);
+});
+
+test("panel: direct progress, unknown size, retry and file verification", () => {
+  const j = { id: "d", revision: 3, state: "downloading", progress: { bytesReceived: 800, bytesTotal: 1000 } };
+  assert.equal(jobPercent(reconcileJob(j, { ...j, progress: { bytesReceived: 200, bytesTotal: 0 } })), 80);
+  assert.equal(jobPercent(reconcileJob(j, { ...j, progress: { bytesReceived: 1000 } })), 99);
+  assert.equal(jobPercent({ ...j, live: true }), null);
+  assert.equal(jobPercent(reconcileJob(j, { ...j, revision: 4, state: "queued", progress: {} })), null);
+});
+
+test("direct: unknown content length is not reported as 100% at each disk write", async () => {
+  const { runDirect } = await import("../core/engine.mjs");
+  const ticks = [];
+  const result = await runDirect("https://cdn.test/movie.mp4", createMemoryStore(), "movie.mp4", {
+    requestOpts: { fetchImpl: async () => new Response(new Uint8Array(1024)) },
+    onProgress: (bytes, total) => ticks.push([bytes, total]),
+  });
+  assert.deepEqual(ticks, [[1024, 0]]);
+  assert.equal(result.total, 1024);
+});
+
+import { runLive, resolveHls } from '../core/engine.mjs';
+const liveIndex = 'https://live.test/window.m3u8';
+const windowText = (n, end = false) => `#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${n}\n#EXTINF:2,\n${n}.ts\n${end ? '#EXT-X-ENDLIST' : ''}`;
+test('live: sliding past missing sequences reports a gap instead of throwing', async () => {
+  let polls = 0;
+  const fetchImpl = async u => new Response(u === liveIndex ? (++polls === 1 ? windowText(10) : windowText(15,true)) : 'segment');
+  const result = await runLive({mediaUrl:liveIndex},createMemoryStore(),'gap.ts',{pollIntervalMs:1, requestOpts:{fetchImpl}});
+  assert.equal(result.sequenceGaps,1);
+  assert.equal(result.segmentsDone,2);
+});
+test('live: wait through an initial empty HLS window', async () => {
+  let polls = 0;
+  const fetchImpl = async () => new Response(++polls === 1 ? '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n' : windowText(100));
+  const plan = await resolveHls(liveIndex,{fetchImpl,waitForLive:true,sleep:async()=>{}});
+  assert.equal(plan.segments[0].sequence,100);
+});
+test('live: an expired first segment is replaced from the next window', async () => {
+  let polls = 0;
+  const fetchImpl = async u => u === liveIndex ? new Response(++polls===1 ? windowText(5) : windowText(6,true)) : u.endsWith('/5.ts') ? new Response('',{status:404}) : new Response('good');
+  const result = await runLive({mediaUrl:liveIndex},createMemoryStore(),'edge.ts',{pollIntervalMs:1,requestOpts:{fetchImpl,maxRetries:0}});
+  assert.equal(result.bytesWritten,4);
+});

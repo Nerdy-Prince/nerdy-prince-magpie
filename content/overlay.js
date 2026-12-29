@@ -761,6 +761,23 @@
     const recent = recentMediaUrls(lastPlayAtOf(v));
     let reply;
     try {
+      // YouTube has its own detection/download path; the page element is a
+      // blob MSE facade and must not be resolved as a generic X/HLS stream.
+      const ytHost = /(^|\.)youtube\.com$/i.test(location.hostname);
+      const ytPath = location.pathname === "/watch" || location.pathname.startsWith("/shorts/") || location.pathname.startsWith("/live/");
+      const ytId = ytPath ? (new URLSearchParams(location.search).get("v") || (location.pathname.match(/^\/(?:shorts|live)\/([\w-]{11})/) || [])[1] || "") : "";
+      if (ytHost && /^[\w-]{11}$/.test(ytId)) {
+        const ytReply = await send({ type: "START_YT_JOB", id: ytId, url: location.href });
+        if (ytReply && ytReply.ok) entry.say("دانلود یوتیوب در پنل آغاز شد");
+        else if (ytReply && ytReply.error && /شناسه|اطلاعات|HTTP/.test(ytReply.error)) {
+          // The SW may not yet have the row if the overlay loaded before
+          // page detection finished; request the same public metadata path.
+          await send({ type: "YT_DETECTED", id: ytId, pageUrl: location.href, title: document.title || "", player: null });
+          const retry = await send({ type: "START_YT_JOB", id: ytId, url: location.href });
+          entry.say(retry && retry.ok ? "دانلود یوتیوب در پنل آغاز شد" : ((retry && retry.error) || "دانلود یوتیوب آغاز نشد"));
+        } else entry.say((ytReply && ytReply.error) || "دانلود یوتیوب آغاز نشد");
+        return;
+      }
       reply = await send({
         type: "OVERLAY_DOWNLOAD",
         pageUrl: location.href,

@@ -1,7 +1,7 @@
 {
   "name": "nerdy-prince-magpie",
-  "version": "3.8.4",
-  "description": "Magpie — collects videos and streams on any page (direct, HLS with AES-128, static DASH) with a side-panel preview, resumable verified downloads and live HLS recording.",
+  "version": "3.9.0",
+  "description": "Magpie — collects videos and streams on any page (direct, HLS with AES-128, static DASH, YouTube) with a side-panel preview, resumable verified downloads and live HLS recording.",
   "main": "background.js",
   "type": "module",
   "author": "Nerdy Prince <https://github.com/Nerdy-Prince> (https://x.com/Nerdy_Prince1)",
@@ -30,7 +30,10 @@
   },
   "scripts": {
     "test": "node --test tests/core.test.mjs tests/engine.test.mjs tests/dash.test.mjs tests/mp4.test.mjs tests/ts.test.mjs tests/store.test.mjs tests/drm.test.mjs tests/hardening.test.mjs tests/network-policy.test.mjs",
-    "test:all": "npm run lint && npm test && npm run test:e2e && npm run test:capture && npm run test:split && npm run test:anchors && npm run test:shelf && npm run test:audio && npm run test:local-policy",
+    "test:youtube": "node tests/e2e/youtube.mjs",
+    "test:live": "node tests/e2e/live.mjs",
+    "test:queue": "node tests/e2e/queue.mjs",
+    "test:all": "npm run lint && npm test && npm run test:e2e && npm run test:capture && npm run test:split && npm run test:anchors && npm run test:shelf && npm run test:audio && npm run test:local-policy && npm run test:queue && npm run test:live && npm run test:youtube",
     "test:e2e": "node tests/e2e/smoke.mjs && node tests/e2e/acceptance.mjs",
     "test:smoke": "node tests/e2e/smoke.mjs",
     "test:acceptance": "node tests/e2e/acceptance.mjs",
